@@ -2,6 +2,8 @@
 
 import pytest
 import numpy as np
+from pathlib import Path
+
 import pandas as pd
 from argparse import Namespace
 from unittest.mock import patch
@@ -359,9 +361,17 @@ class TestValidateArgs:
         with pytest.raises(SystemExit):
             validate_args(args)
 
-    def test_terminal_relax_without_library_type(self, tmp_path):
+    def test_terminal_relax_without_library_type_default_profile(self, tmp_path):
         args = self._base_args(tmp_path)
         args.terminal_relax = True
+        args.no_coverage_profile = False
+        args.library_type = "WARNING_UNSPECIFIED"
+        validate_args(args)  # empirical profile supersedes legacy --terminal_relax
+
+    def test_terminal_relax_without_library_type_legacy(self, tmp_path):
+        args = self._base_args(tmp_path)
+        args.terminal_relax = True
+        args.no_coverage_profile = True
         args.library_type = "WARNING_UNSPECIFIED"
         with pytest.raises(SystemExit):
             validate_args(args)
@@ -406,3 +416,143 @@ class TestBuildArgumentParser:
         assert args.prefix == "MAJEC_output"
         assert args.strandedness == 0
         assert args.paired_end is False
+        assert args.no_coverage_profile is False
+
+
+class TestJunctionCountCacheKey:
+    """0.2.1 caches hold per-fragment, 1/NH junction counts under 'junction_metrics',
+    the key 0.2.0 used for per-record counts. The cache key must tell them apart."""
+
+    def _key(self, tmp_path):
+        import json, hashlib
+
+        from majec.utils.cache import PipelineCache
+
+        bam = tmp_path / "s.bam"
+        bam.write_bytes(b"x")
+        meta = {
+            "gene_checksum": "g",
+            "te_checksum": None,
+            "creation_date": "d",
+            "n_transcripts": 1,
+        }
+        args = Namespace(strandedness=2, paired_end=True)
+        key, factors = PipelineCache(str(tmp_path / "c")).get_cache_key(
+            str(bam), meta, args
+        )
+        return key, factors, json, hashlib
+
+    def test_key_records_the_junction_count_rule(self, tmp_path):
+        _, factors, _, _ = self._key(tmp_path)
+        assert factors["junction_counts"] == "fragment_1/NH"
+
+    def test_a_020_cache_key_no_longer_matches(self, tmp_path):
+        key, factors, json, hashlib = self._key(tmp_path)
+        old = {k: v for k, v in factors.items() if k != "junction_counts"}
+        old_key = hashlib.md5(json.dumps(old, sort_keys=True).encode()).hexdigest()
+        assert old_key != key
+
+    def test_experiment_flags_are_gone(self):
+        from majec.pipeline import build_argument_parser
+
+        with pytest.raises(SystemExit):
+            build_argument_parser().parse_args(
+                ["--annotation", "a", "--bams", "b", "--junction_count_mode", "all"]
+            )
+
+
+class TestCoreCompatibility:
+    """A majec-core older than 0.2.1 returns per-record junction counts under the
+    same key; majec must refuse it rather than use and cache them as 0.2.1 counts."""
+
+    def test_old_core_is_refused(self, monkeypatch):
+        import types
+
+        import majec.eqc_builder_rust as ebr
+
+        monkeypatch.setattr(ebr, "majec_core", types.SimpleNamespace())
+        problem = ebr.core_incompatibility()
+        assert problem and "pip install -U majec-core" in problem
+
+    def test_matching_core_is_accepted(self, monkeypatch):
+        import types
+
+        import majec.eqc_builder_rust as ebr
+
+        core = types.SimpleNamespace(JUNCTION_COUNT_RULE=ebr.JUNCTION_COUNT_RULE)
+        monkeypatch.setattr(ebr, "majec_core", core)
+        assert ebr.core_incompatibility() is None
+
+    def test_no_core_means_pysam_not_an_error(self, monkeypatch):
+        import majec.eqc_builder_rust as ebr
+
+        monkeypatch.setattr(ebr, "majec_core", None)
+        assert ebr.core_incompatibility() is None
+
+    def test_installed_core_is_compatible(self):
+        import majec.eqc_builder_rust as ebr
+
+        if not ebr.RUST_AVAILABLE:
+            pytest.skip("majec_core not installed")
+        assert ebr.core_incompatibility() is None
+
+
+class TestLightModeDoesNotChangeCounts:
+    """--light only skips tracking and reports; the counts must not move.
+
+    Before 0.2.1, subset and TSL penalties were applied only to transcripts in
+    the prior-tracking table (those with unique reads) when tracking was on, and
+    to every transcript with a non-zero prior under --light. That changed
+    ~0.2% of SG-NEx counts between the two modes.
+    """
+
+    DATA = Path(__file__).parent / "data"
+
+    def _run(self, tmp_path, tag, bam, annotation, extra):
+        import subprocess
+        import sys
+
+        prefix = tmp_path / tag
+        code = (
+            "import sys; from majec.pipeline import main; "
+            "sys.argv = ['majec_run_pipeline'] + sys.argv[1:]; main()"
+        )
+        cmd = [
+            sys.executable,
+            "-c",
+            code,
+            "--annotation",
+            str(annotation),
+            "--bams",
+            str(bam),
+            "--threads",
+            "1",
+            "--tempdir",
+            str(tmp_path),
+            "--use_junction_completeness",
+            "--use_subset_penalty",
+            "--output_tpm",
+            "--prefix",
+            str(prefix),
+        ] + extra
+        subprocess.run(cmd, check=True, capture_output=True, cwd=tmp_path)
+        return pd.read_csv(f"{prefix}_total_EM_counts.tsv", sep="\t", index_col=0)
+
+    # The demo fixture is the only one whose annotation loads in a full pipeline
+    # run; pseudogene_sim_annotation is a stripped file for the builder parity
+    # tests (no metadata). The fix was validated on SG-NEx A549 (byte-identical
+    # tracked vs --light); this guards the invariant from here on.
+    @pytest.mark.parametrize(
+        "bam,annotation,flags",
+        [("demo_singleend.bam", "demo_singleend_annotation.pkl.gz", [])],
+        ids=["single_end_demo"],
+    )
+    def test_light_and_tracked_counts_identical(self, tmp_path, bam, annotation, flags):
+        bam, annotation = self.DATA / bam, self.DATA / annotation
+        if not bam.exists():
+            pytest.skip("fixture missing")
+        tracked = self._run(
+            tmp_path, "tracked", bam, annotation, flags + ["--verbose_output"]
+        )
+        light = self._run(tmp_path, "light", bam, annotation, flags + ["--light"])
+        pd.testing.assert_frame_equal(tracked, light, check_exact=True)

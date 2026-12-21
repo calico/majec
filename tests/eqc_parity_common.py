@@ -126,9 +126,26 @@ def assert_payloads_match(rust, py, context=""):
             err_msg=f"{field} differs{where}",
         )
 
-    assert (
-        rust["junction_metrics"] == py["junction_metrics"]
-    ), f"junction_metrics differ{where}"
+    # Junction counts are sums of 1/NH (0.2.1), and per-transcript totals add them
+    # in each builder's own order, so compare to 1e-9, not bit for bit.
+    r_jm, p_jm = rust["junction_metrics"], py["junction_metrics"]
+    assert set(r_jm) == set(p_jm), f"transcripts with junction metrics differ{where}"
+    for tx, a in r_jm.items():
+        b = p_jm[tx]
+        assert set(a) == set(b), f"junction metric fields differ for {tx}{where}"
+        for field, value in a.items():
+            if field == "observed_junctions":
+                assert set(value) == set(
+                    b[field]
+                ), f"observed junctions differ for {tx}{where}"
+                for jid, count in value.items():
+                    assert count == pytest.approx(
+                        b[field][jid], rel=1e-9
+                    ), f"junction {jid} of {tx} differs{where}"
+            else:
+                assert value == pytest.approx(
+                    b[field], rel=1e-9
+                ), f"{field} of {tx} differs{where}"
 
     r_fh = rust["stats"].get("fragment_length_hist")
     p_fh = py["stats"].get("fragment_length_hist")

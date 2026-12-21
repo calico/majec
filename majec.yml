@@ -27,10 +27,10 @@ channels:
 
 dependencies:
   # --- External Command-Line Tools ---
-  # MAJEC itself reads BAMs directly. samtools is used only by the optional
-  # majec_calc_frag_len prepass; subread (featureCounts >=2.0.2, for
-  # --countReadPairs) only by majec_calc_thresholds; sqlite by majec_build_db.
-  # None of them is needed by majec_run_pipeline.
+  # MAJEC itself reads BAMs directly. subread (featureCounts >=2.0.2, for
+  # --countReadPairs) is used only by majec_calc_thresholds, sqlite by
+  # majec_build_db; samtools by none of them since 0.3.0 (kept for the BAM checks
+  # in docs/bam_preparation.md). None is needed by majec_run_pipeline.
   - samtools=1.22.1
   - subread>=2.0.2
   - sqlite=3.50.4

@@ -1,77 +1,79 @@
 [build-system]
-requires = ["poetry-core>=1.0.0"]
+requires = ["poetry-core>=2.0.0,<3.0.0"]  # 2.0 reads the PEP 621 [project] table
 build-backend = "poetry.core.masonry.api"
 
-[tool.poetry]
+# --- PACKAGE METADATA (PEP 621) ---
+[project]
 name = "majec"
-version = "0.2.0"
+version = "0.3.0"
 description = "Momentum-Accelerated Junction-Enhanced Counting Ecosystem"
-authors = ["Ari J. Firestone <arijfire@alumni.stanford.edu>"]
+authors = [{ name = "Ari J. Firestone", email = "arijfire@alumni.stanford.edu" }]
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 readme = "README.md"
-packages = [{include = "majec", from = "src"}]
+requires-python = ">=3.11,<4.0"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: POSIX :: Linux",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Intended Audience :: Science/Research",
 ]
+dependencies = [
+    "numpy>=2.3,<3.0",
+    "pandas>=2.3,<4",  # 3.x tested (CI keeps the 3.11 jobs on 2.x)
+    "scipy>=1.16",  # truncated-normal effective lengths
+    "pysam>=0.22",  # pure-Python EqC builder; always available, so a plain install works
+]
 
-# --- DEPENDENCY DEFINITIONS ---
-# All dependencies, including optional ones, are defined here.
-[tool.poetry.dependencies]
-python = "^3.11"
-
-# --- Core Dependencies ---
-numpy = "^2.3"
-pandas = "^2.3"
-scipy = ">=1.16"   # truncated-normal effective lengths
-pysam = ">=0.22"   # pure-Python EqC builder; always available, so a plain install works
-
-# --- Optional Dependencies ---
-# They are defined here but marked as "optional".
-# They will only be installed if an "extra" group calls them.
-polars = { version = ">=1.33", optional = true }
-plotly = { version = ">=6.3", optional = true }
-kaleido = { version = ">=1.0", optional = true }
-pypdf = { version = ">=6.21.4", optional = true }
-xlsxwriter = { version = ">=3.1", optional = true }
+[project.optional-dependencies]
 # Compiled EqC builder (Rust, prebuilt wheels): the same results as the pysam
 # builder with a roughly 6x faster BAM scan. Optional, so a plain `pip install
 # majec` never needs Rust; the pipeline falls back to pysam and logs which ran.
 # On a platform with no wheel, `majec[rust]` tries to compile and needs a Rust
 # toolchain.
-majec-core = { version = ">=0.2.0", optional = true }
-
-# --- OPTIONAL DEPENDENCY GROUPS ("EXTRAS") ---
-# This section now contains ONLY the names of the packages.
-# The versions are managed in the section above.
-[tool.poetry.extras]
-rust = ["majec-core"]
-database = ["polars"]
-viz = ["plotly", "kaleido", "pypdf", "xlsxwriter"]
+rust = ["majec-core>=0.3.0"]  # 0.3.0: fragment_1/NH junction counts + CSR coverage-profile priors
+database = ["polars>=1.33"]
+viz = ["plotly>=6.3", "kaleido>=1.0", "pypdf>=6.21.4", "xlsxwriter>=3.1"]
 tools = []  # kept so `majec[tools]` still resolves; scipy is now a core dependency
-full_analysis = ["polars", "plotly", "kaleido", "pypdf", "xlsxwriter"]
+full_analysis = ["polars>=1.33", "plotly>=6.3", "kaleido>=1.0", "pypdf>=6.21.4", "xlsxwriter>=3.1"]
 
-# --- DEV DEPENDENCIES (not published to PyPI) ---
-# A group, not an extra: extras are published in the wheel's metadata, so
-# `pytest` as an extra puts a test-only dependency in front of every user.
+[project.urls]
+Repository = "https://github.com/calico/majec"
+Documentation = "https://github.com/calico/majec/tree/master/docs"
+Changelog = "https://github.com/calico/majec/blob/master/CHANGELOG.md"
+
+# --- SCRIPT ENTRY POINTS ---
+# Commands with an optional extra or external program start in majec.cli, which
+# checks for it first and says how to install it if it is missing.
+[project.scripts]
+majec_run_pipeline = "majec.pipeline:main"
+majec_precompute_annotations = "majec.preprocess:main"
+majec_build_db = "majec.cli:build_db"
+majec_add_norm_factors = "majec.tools.normalization:main"
+majec_prepare_deseq2 = "majec.analysis.deseq2:main"
+majec_visualize = "majec.cli:visualize"
+majec_calc_frag_len = "majec.tools.fragment_lengths:main"
+majec_calc_thresholds = "majec.cli:calc_thresholds"
+
+# --- POETRY-SPECIFIC SETTINGS ---
+[tool.poetry]
+packages = [{include = "majec", from = "src"}]
+
+# Dev dependencies (not published to PyPI). A group, not an extra: extras are
+# published in the wheel's metadata, so `pytest` as an extra puts a test-only
+# dependency in front of every user.
 [tool.poetry.group.dev.dependencies]
 pytest = "^9.0.3"  # <9.0.3 is CVE-2025-71176 (tmpdir handling)
 
-# --- SCRIPT ENTRY POINTS ---
-[tool.poetry.scripts]
-majec_run_pipeline = "majec.pipeline:main"
-majec_precompute_annotations = "majec.preprocess:main"
-majec_build_db = "majec.database:main"
-majec_add_norm_factors = "majec.tools.normalization:main"
-majec_prepare_deseq2 = "majec.analysis.deseq2:main"
-majec_visualize = "majec.analysis.visualization:main"
-majec_calc_frag_len = "majec.tools.fragment_lengths:main"
-majec_calc_thresholds = "majec.tools.thresholds:main"
+# --- FORMATTING ---
+# black otherwise infers every version allowed by requires-python (up to 3.15)
+# and may use syntax that 3.11 cannot parse.
+[tool.black]
+target-version = ["py311"]  # the oldest supported Python: black then uses only syntax all of them parse
 
 # --- TESTS ---
 [tool.pytest.ini_options]

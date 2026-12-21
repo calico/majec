@@ -4,6 +4,7 @@
 //! Replaces eqc_builder.process_bam() in Python.
 //! Uses noodles (pure-Rust BAM parser) — no C library dependencies.
 
+use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -14,8 +15,8 @@ use std::time::Instant;
 use noodles::bam;
 use noodles::sam;
 use noodles::sam::alignment::record::cigar::op::Kind;
-use noodles::sam::alignment::record::Cigar as CigarTrait;
 use noodles::sam::alignment::record::data::field::Tag;
+use noodles::sam::alignment::record::Cigar as CigarTrait;
 
 use crate::exon_index::ExonIntervalIndex;
 
@@ -78,16 +79,32 @@ fn infer_read_strand(is_read2: bool, is_reverse: bool, strandedness: u8) -> u8 {
     match strandedness {
         1 => {
             if is_read1 {
-                if is_reverse { b'-' } else { b'+' }
+                if is_reverse {
+                    b'-'
+                } else {
+                    b'+'
+                }
             } else {
-                if is_reverse { b'+' } else { b'-' }
+                if is_reverse {
+                    b'+'
+                } else {
+                    b'-'
+                }
             }
         }
         2 => {
             if is_read1 {
-                if is_reverse { b'+' } else { b'-' }
+                if is_reverse {
+                    b'+'
+                } else {
+                    b'-'
+                }
             } else {
-                if is_reverse { b'-' } else { b'+' }
+                if is_reverse {
+                    b'-'
+                } else {
+                    b'+'
+                }
             }
         }
         _ => 0,
@@ -109,9 +126,9 @@ fn bam_has_nh_tag(bam_path: &str, n_records: usize) -> PyResult<(bool, usize)> {
     let file = File::open(bam_path)
         .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("Failed to open BAM: {}", e)))?;
     let mut reader = bam::io::Reader::new(file);
-    let header = reader.read_header()
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(
-            format!("Failed to read BAM header: {}", e)))?;
+    let header = reader.read_header().map_err(|e| {
+        pyo3::exceptions::PyIOError::new_err(format!("Failed to read BAM header: {}", e))
+    })?;
 
     let nh_tag = Tag::new(b'N', b'H');
     let mut seen = 0usize;
@@ -202,21 +219,41 @@ struct BamStats {
     /// (an endpoint in an intron or past the annotated ends). These are exactly
     /// the pairs whose TLEN would be intron-inflated on a genome BAM.
     fragment_span_not_in_exons: u64,
+    // --- Sample-level pre-mRNA / gDNA / gene-splicing QC counters ---
+    has_gene_body_qc: bool,
+    no_feature_intronic_sense: u64,
+    no_feature_intronic_antisense: u64,
+    no_feature_exonic_antisense: u64,
+    no_feature_intergenic: u64,
+    gene_assigned_spliced: u64,
+    gene_assigned_unspliced: u64,
 }
 
 impl BamStats {
     fn new() -> Self {
         BamStats {
-            total_reads: 0, unique_mapped: 0, multimapped: 0, unmapped: 0,
-            low_mapq_unique: 0, no_feature: 0, spliced_reads: 0,
-            junction_refined: 0, junction_novel: 0, junction_incompatible: 0,
-            exon_refined: 0, exon_incompatible: 0,
+            total_reads: 0,
+            unique_mapped: 0,
+            multimapped: 0,
+            unmapped: 0,
+            low_mapq_unique: 0,
+            no_feature: 0,
+            spliced_reads: 0,
+            junction_refined: 0,
+            junction_novel: 0,
+            junction_incompatible: 0,
+            exon_refined: 0,
+            exon_incompatible: 0,
             unique_eqc_size_1: 0,
-            paired_reads_processed: 0, paired_intersection_empty: 0,
+            paired_reads_processed: 0,
+            paired_intersection_empty: 0,
             orphaned_mates: 0,
             multiplicity_derived: false,
-            lr_reads_buffered: 0, lr_reads_unique: 0, lr_reads_multi: 0,
-            lr_alignments_dropped: 0, lr_multi_rescued_low_mapq: 0,
+            lr_reads_buffered: 0,
+            lr_reads_unique: 0,
+            lr_reads_multi: 0,
+            lr_alignments_dropped: 0,
+            lr_multi_rescued_low_mapq: 0,
             lr_secondary_no_feature: 0,
             read_length_samples: Vec::with_capacity(10_000),
             read_length_sampling_done: false,
@@ -224,6 +261,13 @@ impl BamStats {
             fragment_length_hist_unique: FxHashMap::default(),
             genomic_span_hist: FxHashMap::default(),
             fragment_span_not_in_exons: 0,
+            has_gene_body_qc: false,
+            no_feature_intronic_sense: 0,
+            no_feature_intronic_antisense: 0,
+            no_feature_exonic_antisense: 0,
+            no_feature_intergenic: 0,
+            gene_assigned_spliced: 0,
+            gene_assigned_unspliced: 0,
         }
     }
 
@@ -236,23 +280,34 @@ impl BamStats {
         d.set_item("low_mapq_unique", self.low_mapq_unique).unwrap();
         d.set_item("no_feature", self.no_feature).unwrap();
         d.set_item("spliced_reads", self.spliced_reads).unwrap();
-        d.set_item("junction_refined", self.junction_refined).unwrap();
+        d.set_item("junction_refined", self.junction_refined)
+            .unwrap();
         d.set_item("junction_novel", self.junction_novel).unwrap();
-        d.set_item("junction_incompatible", self.junction_incompatible).unwrap();
+        d.set_item("junction_incompatible", self.junction_incompatible)
+            .unwrap();
         d.set_item("exon_refined", self.exon_refined).unwrap();
-        d.set_item("exon_incompatible", self.exon_incompatible).unwrap();
-        d.set_item("unique_eqc_size_1", self.unique_eqc_size_1).unwrap();
-        d.set_item("paired_reads_processed", self.paired_reads_processed).unwrap();
-        d.set_item("paired_intersection_empty", self.paired_intersection_empty).unwrap();
+        d.set_item("exon_incompatible", self.exon_incompatible)
+            .unwrap();
+        d.set_item("unique_eqc_size_1", self.unique_eqc_size_1)
+            .unwrap();
+        d.set_item("paired_reads_processed", self.paired_reads_processed)
+            .unwrap();
+        d.set_item("paired_intersection_empty", self.paired_intersection_empty)
+            .unwrap();
         d.set_item("orphaned_mates", self.orphaned_mates).unwrap();
-        d.set_item("multiplicity_derived", self.multiplicity_derived).unwrap();
+        d.set_item("multiplicity_derived", self.multiplicity_derived)
+            .unwrap();
         if self.multiplicity_derived {
-            d.set_item("lr_reads_buffered", self.lr_reads_buffered).unwrap();
+            d.set_item("lr_reads_buffered", self.lr_reads_buffered)
+                .unwrap();
             d.set_item("lr_reads_unique", self.lr_reads_unique).unwrap();
             d.set_item("lr_reads_multi", self.lr_reads_multi).unwrap();
-            d.set_item("lr_alignments_dropped", self.lr_alignments_dropped).unwrap();
-            d.set_item("lr_multi_rescued_low_mapq", self.lr_multi_rescued_low_mapq).unwrap();
-            d.set_item("lr_secondary_no_feature", self.lr_secondary_no_feature).unwrap();
+            d.set_item("lr_alignments_dropped", self.lr_alignments_dropped)
+                .unwrap();
+            d.set_item("lr_multi_rescued_low_mapq", self.lr_multi_rescued_low_mapq)
+                .unwrap();
+            d.set_item("lr_secondary_no_feature", self.lr_secondary_no_feature)
+                .unwrap();
         }
         // Median read length from sampled reads
         if !self.read_length_samples.is_empty() {
@@ -276,8 +331,13 @@ impl BamStats {
             }
             d.set_item("fragment_length_hist", h).unwrap();
             summarize_hist(py, &d, "fragment_length", &self.fragment_length_hist, None);
-            summarize_hist(py, &d, "fragment_length_capped", &self.fragment_length_hist,
-                           Some(FRAG_CAP));
+            summarize_hist(
+                py,
+                &d,
+                "fragment_length_capped",
+                &self.fragment_length_hist,
+                Some(FRAG_CAP),
+            );
         }
 
         // Diagnostics. Neither is meant to be consumed downstream; they exist so
@@ -288,16 +348,46 @@ impl BamStats {
         // often, which biases the mean up ~8%. `genomic_span` is those same
         // pairs measured without removing introns, i.e. what TLEN reports.
         if !self.fragment_length_hist_unique.is_empty() {
-            let u: FxHashMap<u32, f64> = self.fragment_length_hist_unique.iter()
-                .map(|(&k, &v)| (k, v as f64)).collect();
+            let u: FxHashMap<u32, f64> = self
+                .fragment_length_hist_unique
+                .iter()
+                .map(|(&k, &v)| (k, v as f64))
+                .collect();
             summarize_hist(py, &d, "fragment_length_unique", &u, None);
         }
         if !self.genomic_span_hist.is_empty() {
-            let g: FxHashMap<u32, f64> = self.genomic_span_hist.iter()
-                .map(|(&k, &v)| (k, v as f64)).collect();
+            let g: FxHashMap<u32, f64> = self
+                .genomic_span_hist
+                .iter()
+                .map(|(&k, &v)| (k, v as f64))
+                .collect();
             summarize_hist(py, &d, "genomic_span", &g, None);
         }
-        d.set_item("fragment_span_not_in_exons", self.fragment_span_not_in_exons).unwrap();
+        d.set_item(
+            "fragment_span_not_in_exons",
+            self.fragment_span_not_in_exons,
+        )
+        .unwrap();
+        d.set_item("has_gene_body_qc", self.has_gene_body_qc)
+            .unwrap();
+        d.set_item("no_feature_intronic_sense", self.no_feature_intronic_sense)
+            .unwrap();
+        d.set_item(
+            "no_feature_intronic_antisense",
+            self.no_feature_intronic_antisense,
+        )
+        .unwrap();
+        d.set_item(
+            "no_feature_exonic_antisense",
+            self.no_feature_exonic_antisense,
+        )
+        .unwrap();
+        d.set_item("no_feature_intergenic", self.no_feature_intergenic)
+            .unwrap();
+        d.set_item("gene_assigned_spliced", self.gene_assigned_spliced)
+            .unwrap();
+        d.set_item("gene_assigned_unspliced", self.gene_assigned_unspliced)
+            .unwrap();
         d
     }
 }
@@ -325,10 +415,15 @@ fn summarize_hist(
         return;
     }
     let mean = sum / n;
-    let var: f64 = hist.iter()
+    let var: f64 = hist
+        .iter()
         .filter(|(&len, _)| keep(len))
-        .map(|(&len, &w)| { let e = len as f64 - mean; e * e * w })
-        .sum::<f64>() / n;
+        .map(|(&len, &w)| {
+            let e = len as f64 - mean;
+            e * e * w
+        })
+        .sum::<f64>()
+        / n;
 
     let mut lengths: Vec<u32> = hist.keys().copied().filter(|&l| keep(l)).collect();
     lengths.sort_unstable();
@@ -348,7 +443,8 @@ fn summarize_hist(
     d.set_item(format!("{prefix}_n"), n).unwrap();
     d.set_item(format!("{prefix}_mean"), mean).unwrap();
     d.set_item(format!("{prefix}_sd"), var.sqrt()).unwrap();
-    d.set_item(format!("{prefix}_median"), quantile(0.50)).unwrap();
+    d.set_item(format!("{prefix}_median"), quantile(0.50))
+        .unwrap();
     d.set_item(format!("{prefix}_p10"), quantile(0.10)).unwrap();
     d.set_item(format!("{prefix}_p90"), quantile(0.90)).unwrap();
     d.set_item(format!("{prefix}_p99"), quantile(0.99)).unwrap();
@@ -441,7 +537,7 @@ fn accumulate_unique(
 ///     dict with keys: unique_eqc, unique_counts, multi_eqc, multi_counts,
 ///                     junction_counts, stats
 #[pyfunction]
-#[pyo3(signature = (bam_path, exon_index, junction_unstranded, strandedness=2, paired_end=true, min_mapq=30, max_reads=None, use_alignment_scoring=false, as_temperature=10.0, measure_fragment_length=true, derive_multiplicity=None, lr_score_ratio=0.0, lr_min_mapq=None))]
+#[pyo3(signature = (bam_path, exon_index, junction_unstranded, strandedness=2, paired_end=true, min_mapq=30, max_reads=None, use_alignment_scoring=false, as_temperature=10.0, measure_fragment_length=true, derive_multiplicity=None, lr_score_ratio=0.0, lr_min_mapq=None, te_feature_mask=None))]
 pub fn process_bam(
     py: Python<'_>,
     bam_path: &str,
@@ -457,19 +553,40 @@ pub fn process_bam(
     derive_multiplicity: Option<bool>,
     lr_score_ratio: f64,
     lr_min_mapq: Option<u8>,
+    te_feature_mask: Option<PyBuffer<u8>>,
 ) -> PyResult<Py<PyAny>> {
+    // Optional TE mask (1 = TE feature, 0 = gene transcript) for pure gene-splicing QC.
+    let te_mask_slice: Option<&[u8]> = if let Some(ref buf) = te_feature_mask {
+        if buf.dimensions() != 1 || !buf.is_c_contiguous() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "te_feature_mask must be a 1-D C-contiguous uint8 array",
+            ));
+        }
+        let len = buf.item_count();
+        if len == 0 {
+            None
+        } else {
+            // SAFETY: 1-D contiguous u8 buffer, GIL held during scan.
+            Some(unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, len) })
+        }
+    } else {
+        None
+    };
+
     // Open BAM file & read header to get chromosome names
     let file = File::open(bam_path)
         .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("Failed to open BAM: {}", e)))?;
     let mut reader = bam::io::Reader::new(file);
-    let header = reader.read_header()
-        .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("Failed to read BAM header: {}", e)))?;
+    let header = reader.read_header().map_err(|e| {
+        pyo3::exceptions::PyIOError::new_err(format!("Failed to read BAM header: {}", e))
+    })?;
 
     // Build BAM ref_seq_id -> exon_index chrom_id mapping,
     // and reverse mapping chrom_id -> chrom name for final export
     let ref_seqs = header.reference_sequences();
     let chrom_names: Vec<String> = ref_seqs.keys().map(|name| name.to_string()).collect();
-    let ref_to_chrom_id: Vec<Option<usize>> = chrom_names.iter()
+    let ref_to_chrom_id: Vec<Option<usize>> = chrom_names
+        .iter()
         .map(|name| exon_index.get_chrom_id(name))
         .collect();
     let mut chrom_id_to_name: FxHashMap<usize, &str> = FxHashMap::default();
@@ -499,17 +616,38 @@ pub fn process_bam(
     // When AS-weighting is off: union features per read (current behavior)
     let mut multi_read_features: FxHashMap<Vec<u8>, FxHashSet<u32>> = FxHashMap::default();
     // When AS-weighting is on: keep per-alignment (features, AS) pairs per read
-    let mut multi_read_alignments: FxHashMap<Vec<u8>, Vec<(FxHashSet<u32>, i64)>> = FxHashMap::default();
+    let mut multi_read_alignments: FxHashMap<Vec<u8>, Vec<(FxHashSet<u32>, i64)>> =
+        FxHashMap::default();
     // When multiplicity is derived from the read name: every read, unique or not
     let mut lr_reads: FxHashMap<Vec<u8>, Vec<LrAlignment>> = FxHashMap::default();
-    let mut junction_agg_counts: FxHashMap<(usize, u32, u32), u32> = FxHashMap::default();
+    // Annotated-junction counts for the priors (since 0.3.0): once per fragment,
+    // weighted 1/NH. A fragment adds 1/NH to every junction in the union of its
+    // mates' junctions, so overlapping mates crossing one junction add 1/NH, not
+    // 2/NH, and a multimapping fragment adds 1 in total over its loci. Single-end
+    // reads and orphan mates are their own fragment. Derive mode counts +1 per
+    // alignment instead: NH is unknown while the record is scanned there, and every
+    // read is single-end anyway. (0.2.0 counted +1 per alignment record throughout.)
+    let mut junction_tally: FxHashMap<(usize, u32, u32), f64> = FxHashMap::default();
     let mut stats = BamStats::new();
+    stats.has_gene_body_qc = exon_index.has_gene_bodies();
 
     // Paired-end mate buffer keyed by (read_name, HI_tag) to pair mates at correct locus.
     // Carries (features, is_unique, AS, chrom_id, span_start, span_end); the last three
     // exist so the fragment length can be measured when the mate arrives.
-    let mut mate_buffer: FxHashMap<(Vec<u8>, u32), (FxHashSet<u32>, bool, i64, usize, u32, u32)> =
-        FxHashMap::default();
+    #[allow(clippy::type_complexity)]
+    let mut mate_buffer: FxHashMap<
+        (Vec<u8>, u32),
+        (
+            FxHashSet<u32>,
+            bool,
+            i64,
+            usize,
+            u32,
+            u32,
+            Vec<(usize, u32, u32)>,
+            u8,
+        ),
+    > = FxHashMap::default();
 
     let mut reads_since_check: u64 = 0;
     let mut total_records: u64 = 0;
@@ -548,26 +686,40 @@ pub fn process_bam(
 
     if derive_mode {
         let filter_desc = if lr_score_ratio > 0.0 {
-            format!("Alignments scoring below {:.0}% of their read's best AS are dropped",
-                    lr_score_ratio * 100.0)
+            format!(
+                "Alignments scoring below {:.0}% of their read's best AS are dropped",
+                lr_score_ratio * 100.0
+            )
         } else {
             "No AS filter (lr_score_ratio <= 0): every alignment the aligner \
-             reported is taken as a real locus".to_string()
+             reported is taken as a real locus"
+                .to_string()
         };
-        logging.call_method1("warning", (format!(
-            "No NH tag found in {} — deriving read multiplicity from read name. {}; \
+        logging.call_method1(
+            "warning",
+            (format!(
+                "No NH tag found in {} — deriving read multiplicity from read name. {}; \
              surviving multi-locus reads go to the multimapper EM{}.",
-            bam_path,
-            filter_desc,
-            if use_alignment_scoring { " with AS-weighted priors" } else { " at equal weight" },
-        ),))?;
-        logging.call_method1("info", (format!(
-            "  MAPQ floor for reads resolving unique: {}{} (not min_mapq={}, a STAR \
+                bam_path,
+                filter_desc,
+                if use_alignment_scoring {
+                    " with AS-weighted priors"
+                } else {
+                    " at equal weight"
+                },
+            ),),
+        )?;
+        logging.call_method1(
+            "info",
+            (format!(
+                "  MAPQ floor for reads resolving unique: {}{} (not min_mapq={}, a STAR \
              calibration that would re-test the alternative the AS filter already \
              rejected, and would delete rather than reclassify near-ties)",
-            lr_mapq_floor,
-            if lr_mapq_floor == 0 { " (off)" } else { "" }, min_mapq,
-        ),))?;
+                lr_mapq_floor,
+                if lr_mapq_floor == 0 { " (off)" } else { "" },
+                min_mapq,
+            ),),
+        )?;
     }
 
     // Tag keys — constructed once, not per record
@@ -643,7 +795,9 @@ pub fn process_bam(
         }
 
         // NH tag
-        let nh: u8 = record.data().get(&nh_tag)
+        let nh: u8 = record
+            .data()
+            .get(&nh_tag)
             .and_then(|v| {
                 use sam::alignment::record_buf::data::field::Value;
                 match v {
@@ -670,7 +824,9 @@ pub fn process_bam(
         }
 
         // HI tag (hit index) — used to pair PE mates at the correct locus
-        let hi_value: u32 = record.data().get(&hi_tag)
+        let hi_value: u32 = record
+            .data()
+            .get(&hi_tag)
             .and_then(|v| {
                 use sam::alignment::record_buf::data::field::Value;
                 match v {
@@ -709,7 +865,9 @@ pub fn process_bam(
         // and always in derive mode, where it is the only evidence available for
         // separating a real second locus from one minimap2 merely reported.
         let as_score: i64 = if use_alignment_scoring || derive_mode {
-            record.data().get(&as_tag)
+            record
+                .data()
+                .get(&as_tag)
                 .and_then(|v| {
                     use sam::alignment::record_buf::data::field::Value;
                     match v {
@@ -766,6 +924,9 @@ pub fn process_bam(
                     stats.lr_secondary_no_feature += 1;
                 } else {
                     stats.no_feature += 1;
+                    if !is_secondary && stats.has_gene_body_qc {
+                        stats.no_feature_intergenic += 1;
+                    }
                 }
                 continue;
             }
@@ -779,6 +940,15 @@ pub fn process_bam(
                 stats.lr_secondary_no_feature += 1;
             } else {
                 stats.no_feature += 1;
+                if !is_secondary && stats.has_gene_body_qc {
+                    match exon_index.classify_no_feature(chrom_id, &aligned_blocks, tx_strand) {
+                        1 => stats.no_feature_intronic_sense += 1,
+                        2 => stats.no_feature_intronic_antisense += 1,
+                        3 => stats.no_feature_intergenic += 1,
+                        4 => stats.no_feature_exonic_antisense += 1,
+                        _ => {}
+                    }
+                }
             }
             continue;
         }
@@ -789,13 +959,18 @@ pub fn process_bam(
 
         // Query junction compatibility using tuple keys
         let mut junction_compatible_txs: Option<FxHashSet<u32>> = None;
+        // This record's annotated junctions, counted once its fragment is complete
+        let mut rec_juncs: Vec<(usize, u32, u32)> = Vec::new();
         if !splice_junctions.is_empty() {
             let mut junc_sets: Vec<&FxHashSet<u32>> = Vec::new();
             for &(donor, acceptor) in &splice_junctions {
                 let junc_key = (chrom_id, donor, acceptor);
                 if let Some(tx_set) = junc_lookup.get(&junc_key) {
                     junc_sets.push(tx_set);
-                    *junction_agg_counts.entry(junc_key).or_insert(0) += 1;
+                    rec_juncs.push(junc_key);
+                    if derive_mode {
+                        *junction_tally.entry(junc_key).or_insert(0.0) += 1.0;
+                    }
                 }
             }
             if !junc_sets.is_empty() {
@@ -814,13 +989,16 @@ pub fn process_bam(
         if let Some(ref junc_txs) = junction_compatible_txs {
             if has_containment {
                 // Best case: containment ∩ junctions ∩ overlap
-                let triple: FxHashSet<u32> = contained_txs.iter()
+                let triple: FxHashSet<u32> = contained_txs
+                    .iter()
                     .filter(|tx| junc_txs.contains(tx) && exon_overlap_txs.contains(tx))
-                    .copied().collect();
+                    .copied()
+                    .collect();
                 if !triple.is_empty() {
                     if triple.len() < exon_overlap_txs.len() {
                         // Count which filter contributed
-                        let junc_only: FxHashSet<u32> = exon_overlap_txs.intersection(junc_txs).copied().collect();
+                        let junc_only: FxHashSet<u32> =
+                            exon_overlap_txs.intersection(junc_txs).copied().collect();
                         if junc_only.len() < exon_overlap_txs.len() {
                             stats.junction_refined += 1;
                         }
@@ -831,7 +1009,8 @@ pub fn process_bam(
                     features = triple;
                 } else {
                     // Triple empty — try overlap ∩ junctions (current behavior)
-                    let junc_refined: FxHashSet<u32> = exon_overlap_txs.intersection(junc_txs).copied().collect();
+                    let junc_refined: FxHashSet<u32> =
+                        exon_overlap_txs.intersection(junc_txs).copied().collect();
                     if !junc_refined.is_empty() {
                         if junc_refined.len() < exon_overlap_txs.len() {
                             stats.junction_refined += 1;
@@ -840,7 +1019,10 @@ pub fn process_bam(
                         features = junc_refined;
                     } else {
                         // Try overlap ∩ containment
-                        let cont_refined: FxHashSet<u32> = exon_overlap_txs.intersection(&contained_txs).copied().collect();
+                        let cont_refined: FxHashSet<u32> = exon_overlap_txs
+                            .intersection(&contained_txs)
+                            .copied()
+                            .collect();
                         if !cont_refined.is_empty() {
                             stats.junction_incompatible += 1;
                             if cont_refined.len() < exon_overlap_txs.len() {
@@ -856,7 +1038,8 @@ pub fn process_bam(
                 }
             } else {
                 // No containment candidates — junction-only refinement (previous behavior)
-                let junc_refined: FxHashSet<u32> = exon_overlap_txs.intersection(junc_txs).copied().collect();
+                let junc_refined: FxHashSet<u32> =
+                    exon_overlap_txs.intersection(junc_txs).copied().collect();
                 if !junc_refined.is_empty() {
                     if junc_refined.len() < exon_overlap_txs.len() {
                         stats.junction_refined += 1;
@@ -869,7 +1052,10 @@ pub fn process_bam(
             }
         } else if has_containment {
             // No junctions — containment-only refinement
-            let cont_refined: FxHashSet<u32> = exon_overlap_txs.intersection(&contained_txs).copied().collect();
+            let cont_refined: FxHashSet<u32> = exon_overlap_txs
+                .intersection(&contained_txs)
+                .copied()
+                .collect();
             if !cont_refined.is_empty() {
                 if cont_refined.len() < exon_overlap_txs.len() {
                     stats.exon_refined += 1;
@@ -884,6 +1070,23 @@ pub fn process_bam(
             features = exon_overlap_txs;
         }
 
+        // Pure gene-assigned splicing QC (primary alignments only, zero TE denominator coupling)
+        if !is_secondary {
+            let has_gene = match te_mask_slice {
+                Some(mask) => features
+                    .iter()
+                    .any(|&tx| mask.get(tx as usize).copied().unwrap_or(0) == 0),
+                None => true,
+            };
+            if has_gene {
+                if !splice_junctions.is_empty() {
+                    stats.gene_assigned_spliced += 1;
+                } else {
+                    stats.gene_assigned_unspliced += 1;
+                }
+            }
+        }
+
         // Derive-multiplicity route. Multiplicity is unknowable here: this BAM is
         // coordinate-sorted, so a read's secondaries sit nowhere near its primary
         // and nothing local says whether more alignments of this read exist. So
@@ -892,7 +1095,8 @@ pub fn process_bam(
         // ONT library, which is why the mode is gated on the missing tag rather
         // than being the default.
         if derive_mode {
-            let read_name = record.name()
+            let read_name = record
+                .name()
                 .map(|n| <_ as AsRef<[u8]>>::as_ref(&n).to_vec())
                 .unwrap_or_default();
             let mut feats: Vec<u32> = features.into_iter().collect();
@@ -914,10 +1118,19 @@ pub fn process_bam(
             };
 
             let mate_key = (name_bytes.to_vec(), hi_value);
-            if let Some((mate_features, mate_is_unique, mate_as, mate_chrom, mate_lo, mate_hi)) =
-                mate_buffer.remove(&mate_key)
+            if let Some((
+                mate_features,
+                mate_is_unique,
+                mate_as,
+                mate_chrom,
+                mate_lo,
+                mate_hi,
+                mate_juncs,
+                _mate_nh,
+            )) = mate_buffer.remove(&mate_key)
             {
-                let combined: FxHashSet<u32> = features.intersection(&mate_features).copied().collect();
+                let combined: FxHashSet<u32> =
+                    features.intersection(&mate_features).copied().collect();
                 let final_features;
                 if !combined.is_empty() {
                     final_features = combined;
@@ -928,6 +1141,16 @@ pub fn process_bam(
                     }
                 }
                 let final_is_unique = is_unique && mate_is_unique;
+                // Junction counts: each junction in the union of both mates, once, 1/NH
+                let mut frag_juncs = rec_juncs;
+                for j in mate_juncs {
+                    if !frag_juncs.contains(&j) {
+                        frag_juncs.push(j);
+                    }
+                }
+                for &j in &frag_juncs {
+                    *junction_tally.entry(j).or_insert(0.0) += 1.0 / f64::from(nh.max(1));
+                }
                 let pair_as = as_score + mate_as;
                 if !is_secondary {
                     stats.paired_reads_processed += 1;
@@ -993,28 +1216,43 @@ pub fn process_bam(
                             }
                         }
                     }
-                    accumulate_unique(&final_features, &mut unique_eqc, &mut unique_counts, &mut stats);
+                    accumulate_unique(
+                        &final_features,
+                        &mut unique_eqc,
+                        &mut unique_counts,
+                        &mut stats,
+                    );
                 } else {
                     if !is_secondary {
                         stats.multimapped += 1;
                     }
                     if use_alignment_scoring {
-                        multi_read_alignments.entry(name_bytes.to_vec()).or_default()
+                        multi_read_alignments
+                            .entry(name_bytes.to_vec())
+                            .or_default()
                             .push((final_features, pair_as));
                     } else {
-                        multi_read_features.entry(name_bytes.to_vec()).or_default().extend(&final_features);
+                        multi_read_features
+                            .entry(name_bytes.to_vec())
+                            .or_default()
+                            .extend(&final_features);
                     }
                 }
             } else {
                 mate_buffer.insert(
                     mate_key,
-                    (features, is_unique, as_score, chrom_id, read_lo, read_hi),
+                    (
+                        features, is_unique, as_score, chrom_id, read_lo, read_hi, rec_juncs, nh,
+                    ),
                 );
             }
             continue;
         }
 
-        // Single-end route
+        // Single-end route: the read is its own fragment
+        for &j in &rec_juncs {
+            *junction_tally.entry(j).or_insert(0.0) += 1.0 / f64::from(nh.max(1));
+        }
         if is_unique {
             if mapq < min_mapq {
                 stats.low_mapq_unique += 1;
@@ -1025,12 +1263,20 @@ pub fn process_bam(
             if !is_secondary {
                 stats.multimapped += 1;
             }
-            let read_name = record.name().map(|n| <_ as AsRef<[u8]>>::as_ref(&n).to_vec()).unwrap_or_default();
+            let read_name = record
+                .name()
+                .map(|n| <_ as AsRef<[u8]>>::as_ref(&n).to_vec())
+                .unwrap_or_default();
             if use_alignment_scoring {
-                multi_read_alignments.entry(read_name).or_default()
+                multi_read_alignments
+                    .entry(read_name)
+                    .or_default()
                     .push((features, as_score));
             } else {
-                multi_read_features.entry(read_name).or_default().extend(&features);
+                multi_read_features
+                    .entry(read_name)
+                    .or_default()
+                    .extend(&features);
             }
         }
     }
@@ -1038,17 +1284,27 @@ pub fn process_bam(
     // Process orphaned mates (mate never found — count them solo)
     if paired_end && !mate_buffer.is_empty() {
         stats.orphaned_mates = mate_buffer.len() as u64;
-        for ((name, _hi), (features, orphan_is_unique, orphan_as, _chrom, _lo, _hi_pos)) in
-            mate_buffer.drain()
+        for (
+            (name, _hi),
+            (features, orphan_is_unique, orphan_as, _chrom, _lo, _hi_pos, orphan_juncs, orphan_nh),
+        ) in mate_buffer.drain()
         {
+            for &j in &orphan_juncs {
+                *junction_tally.entry(j).or_insert(0.0) += 1.0 / f64::from(orphan_nh.max(1));
+            }
             if orphan_is_unique {
                 accumulate_unique(&features, &mut unique_eqc, &mut unique_counts, &mut stats);
             } else {
                 if use_alignment_scoring {
-                    multi_read_alignments.entry(name).or_default()
+                    multi_read_alignments
+                        .entry(name)
+                        .or_default()
                         .push((features, orphan_as));
                 } else {
-                    multi_read_features.entry(name).or_default().extend(&features);
+                    multi_read_features
+                        .entry(name)
+                        .or_default()
+                        .extend(&features);
                 }
             }
         }
@@ -1133,7 +1389,8 @@ pub fn process_bam(
                 // result does not transfer: it was measured where there was no
                 // score spread to weight by.
                 let tau = (as_temperature * best.max(1) as f64 / 100.0).max(1e-9);
-                let weights: Vec<f64> = keep.iter()
+                let weights: Vec<f64> = keep
+                    .iter()
                     .map(|a| ((a.score - best) as f64 / tau).exp())
                     .collect();
                 let total_weight: f64 = weights.iter().sum();
@@ -1185,7 +1442,8 @@ pub fn process_bam(
             } else {
                 // Softmax: w_i = exp(AS_i / tau), normalized
                 let max_as = alignments.iter().map(|(_, s)| *s).max().unwrap_or(0);
-                let weights: Vec<f64> = alignments.iter()
+                let weights: Vec<f64> = alignments
+                    .iter()
                     .map(|(_, s)| ((*s - max_as) as f64 / as_temperature).exp())
                     .collect();
                 let total_weight: f64 = weights.iter().sum();
@@ -1254,7 +1512,7 @@ pub fn process_bam(
 
     // junction_counts: rebuild string keys only for final Python export
     let py_junc_counts = PyDict::new(py);
-    for ((chrom_id, donor, acceptor), count) in &junction_agg_counts {
+    for ((chrom_id, donor, acceptor), count) in &junction_tally {
         if let Some(chrom) = chrom_id_to_name.get(chrom_id) {
             py_junc_counts.set_item(format!("{}:{}-{}", chrom, donor, acceptor), *count)?;
         }
@@ -1265,12 +1523,17 @@ pub fn process_bam(
     let stats_dict = stats.to_pydict(py);
     stats_dict.set_item("unique_eqc_count", unique_eqc.len())?;
     stats_dict.set_item("multi_eqc_count", multi_eqc.len())?;
-    stats_dict.set_item("total_unique_reads_in_eqc", unique_eqc.values().sum::<u32>())?;
+    stats_dict.set_item(
+        "total_unique_reads_in_eqc",
+        unique_eqc.values().sum::<u32>(),
+    )?;
     // Round, not truncate. Under alignment-score weighting the per-class
     // weights are fractional and their sum lands a few ulps under the true
     // read count, which a bare `as u64` floors away as an off-by-one.
-    stats_dict.set_item("total_multi_reads_in_eqc",
-                        multi_eqc.values().sum::<f64>().round() as u64)?;
+    stats_dict.set_item(
+        "total_multi_reads_in_eqc",
+        multi_eqc.values().sum::<f64>().round() as u64,
+    )?;
     result.set_item("stats", stats_dict)?;
 
     Ok(result.into())

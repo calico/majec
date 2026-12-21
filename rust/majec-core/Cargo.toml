@@ -1,15 +1,20 @@
 [package]
 name = "majec-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "High-performance EqC builder for MAJEC RNA-seq quantification"
+description = "High-performance EqC builder and junction-prior kernels for MAJEC RNA-seq quantification"
+license = "Apache-2.0"
+repository = "https://github.com/calico/majec"
+# Distributed on PyPI as the majec-core wheels, not on crates.io
+publish = false
 
 [lib]
 name = "majec_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module"] }
+# abi3-py311: one wheel per platform for Python 3.11 and every later 3.x (stable ABI)
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 noodles = { version = "0.96", features = ["bam", "sam", "bgzf"] }
 rustc-hash = "2"  # Fast hashing for integer keys
 

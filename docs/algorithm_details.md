@@ -39,14 +39,14 @@ The precomputed annotation also holds everything later stages need:
 
 ### Builders
 
-Two builders apply identical rules and produce the same results:
+Two builders apply identical rules and produce the same results on short reads. Long reads (`--long_read`) need the compiled builder:
 
 | Builder | Package | Notes |
 |---|---|---|
-| Compiled builder (majec-core) | `majec-core`, installed with `pip install "majec[rust]"` or `pip install majec-core` | Optional. Roughly 6× faster on the BAM scan. Required for the long-read options. |
-| Pure-Python builder (pysam) | `pysam` (core dependency) | Always available. Used automatically when majec-core is not installed. |
+| Compiled builder (majec-core) | `majec-core`, installed with `pip install "majec[rust]"` or `pip install majec-core` | Optional for short reads; roughly 6× faster on the BAM scan. **Required for `--long_read`** and the no-NH options. |
+| Pure-Python builder (pysam) | `pysam` (core dependency) | Always available. Used automatically when majec-core is not installed. Short reads only. |
 
-The log records which builder ran. For the compiled builder it also records the majec-core version and a SHA-256 hash of the loaded binary. When caching is on, the same information goes into the `eqc_builder` field of the run manifest (`{prefix}_run_manifest.json`). Each sample's BAM scan is single-threaded, so `--threads` parallelises across samples. See [Installation](installation.md).
+The log records which builder ran. For the compiled builder it also records the majec-core version and a SHA-256 hash of the loaded binary. The same information goes into the `eqc_builder` field of the run manifest (`{prefix}_run_manifest.json`), which every run writes. Each sample's BAM scan is single-threaded, so `--threads` parallelises across samples. See [Installation](installation.md).
 
 ### Which alignments are used
 
@@ -57,7 +57,7 @@ The log records which builder ran. For the compiled builder it also records the 
   - A read with `NH > 1` is a **multimapper**. All of its alignments are used, **including secondary alignments**, and no MAPQ filter is applied.
 - **Strand.** With `--strandedness 1` (read 1 on the transcript strand) or `--strandedness 2` (read 1 on the opposite strand), only features on the inferred transcript strand are candidates. With `--strandedness 0`, both strands are queried.
 
-STAR and HISAT2 write `NH`. For aligners that do not, see [Long-Read Data](#long-read-data-experimental).
+STAR and HISAT2 write `NH`. For long-read aligners (`minimap2`, `pbmm2`) and BAMs without `NH`, see [Long-Read RNA-seq](#long-read-rna-seq).
 
 ### Candidate set for one alignment
 
@@ -95,7 +95,7 @@ TE loci carry no junctions. A read crossing an annotated junction therefore excl
 - **Pairing.** Mates are paired by read name and `HI` tag, so each alignment pair of a multimapper is paired at its own locus.
 - **Mate intersection.** A pair's candidate set is the intersection of the two mates' sets. If the intersection is empty, the union is used.
 - **Unique fragments** add one count to their EqC.
-- **Multimapping reads.** Each alignment pair is intersected first. The resulting sets are then unioned across all of the read's alignments, giving **one** multimapper EqC entry per read.
+- **Multimapping reads.** Each alignment pair is intersected first. The resulting sets are then unioned across all of the read's alignments, giving **one** multimapper EqC entry per read (with `--use_alignment_scoring`, each alignment's set instead gets a weight from its alignment score).
 - **Orphan mates.** A mate whose partner is unmapped, or overlaps no feature, is counted on its own.
 - **Single-end data.** Each read is a fragment.
 
@@ -108,7 +108,7 @@ Pass `--paired_end` for paired-end libraries. Without it, each mate is counted a
 For each sample, the scan produces:
 - **unique EqCs** and **multimapper EqCs** (candidate set → fragment count);
 - **initial unique counts**: each unique fragment split evenly over its candidate set, which is the starting point for the priors;
-- **annotated-junction counts**, tallied per alignment record. Every alignment that crosses an annotated junction adds one to it, whether unique or multimapping, including secondary alignments. The two mates of a pair are tallied separately. These counts drive the priors below.
+- **annotated-junction counts**, tallied once per fragment and weighted 1/NH. Each alignment of a fragment adds 1/NH to every annotated junction it crosses, and a junction crossed by both mates counts once. A uniquely mapped fragment adds one; a fragment with two reported alignments adds ½ at each. These counts drive the priors below. Before 0.3.0 every alignment record added one, with the two mates tallied separately. When multiplicity is derived from read names (no NH tag), counts are per alignment and unweighted.
 - **the measured fragment-length distribution** (paired-end only; see [Effective Length and TPM](#effective-length-and-tpm)).
 
 With `--use_cache`, these results are cached per sample. Prior and EM settings can then be changed without rescanning the BAMs.
@@ -199,7 +199,7 @@ Final Adjusted Priors → EM Algorithm
 
 Priors set the abundances the EM starts from. They do not change the EqCs. They have most influence where the classes alone cannot separate features, for example an isoform whose exons and junctions are all shared with a longer isoform.
 
-With `--verbose_output`, every adjustment is recorded per sample in `{prefix}_{sample}_prior_adjustments.tsv.gz`. See [Output Files](output_files.md).
+With `--output_confidence` or `--verbose_output`, every adjustment is recorded per sample in `{prefix}_{sample}_prior_adjustments.tsv.gz`. See [Output Files](output_files.md).
 
 **Which priors matter in 0.2.0:**
 - **Completeness penalty:** remains important.
@@ -223,13 +223,13 @@ boost[t] = junction_weight × Σ_j∈t( count[j] × (1/n_transcripts[j])^decay_e
 adjusted_count[t] = initial_count[t] + boost[t]
 
 Where:
-- count[j]: Number of alignment records spanning annotated junction j
+- count[j]: Fragments crossing annotated junction j, each weighted 1/NH (see Builder outputs)
 - n_transcripts[j]: Number of transcripts containing junction j
 - decay_exponent: Penalty for shared junctions (--junction_decay_exponent, default: 1.0)
 - junction_weight: Global importance parameter (--junction_weight, default: 3.0)
 ```
 
-Junction counts include multimapping alignments that carry annotated junctions. `--junction_weight 0` disables the boost.
+Junction counts include multimapping alignments that carry annotated junctions, each weighted 1/NH. `--junction_weight 0` disables the boost.
 
 **Example:** A junction shared by 10 transcripts with `decay_exponent=2`:
 
@@ -260,33 +260,43 @@ Features without a TSL get the `NA` value. This includes TE loci, and every tran
 
 A statistical model that penalizes multi-exon transcripts whose annotated junctions are unevenly observed, a sign that the reads belong to a different isoform. Single-exon transcripts and TE loci are not penalized.
 
-**Algorithm:**
+**Empirical per-sample coverage profile (default in 0.3.0):**
+
+Instead of assuming a fixed library-type curve, MAJEC fits a separable relative-coverage model per sample from clean multi-junction calibration transcripts (`≥3` junctions, single-isoform genes or all-unique junctions, `p75 ≥ 10` counts):
+
+```
+g(u, d5, d3) = f(u) · min(h5(d5), 1) · min(h3(d3), 1)
+```
+
+where `u ∈ [0, 1]` is the junction's fractional mature-mRNA position (5′→3′, 10 linear-interpolated bins) and `d5`, `d3` are its mature-mRNA distances in nucleotides from the 5′ and 3′ transcript ends (`[0–150, 150–300, 300–500, >500]` nt). Alternating median updates (15 iterations) fit `f(u)` normalized around the transcript body (`u ∈ [0.3, 0.7]`) and end-distance factors `h5`, `h3` pinned to `1.0` beyond 500 nt. Samples with fewer than 20 calibration transcripts fall back deterministically to a flat uniform profile (`g = 1`).
 
 ```
 For each multi-exon transcript (junction counts in 5'→3' order):
 1. If no junction has reads → penalty = --junction_completeness_min_score
-2. Baseline: median of the non-zero junction counts
-   (root-mean-square instead if the largest count exceeds 50× the median)
-3. Splice competition: for a junction that shares a donor or acceptor with another
-   annotated junction, expected = max(baseline, median count of its competitors)
-4. Terminal dropout modeling (--terminal_relax, needs --library_type and ≥3 junctions):
-   - dT / polyA: expected 5' dropout; random: expected 3' dropout
-   - find the first junction from that end with ≥80% of the median and a rising trend;
-     inside the dropout zone, expected = median × (1 − exp(−r / distance)),
-     r = --terminal_recovery_rate (default: 2)
-5. Z-scores for the three lowest-count junctions:
-   z = (observed − expected) / sqrt(expected + φ × expected²)
+2. Evaluate expected relative weight g_k = max(g(u_k, d5_k, d3_k), 0.01) for each junction
+   (g_k = 1 for single-junction transcripts or transcripts without geometry).
+3. Baseline: median of debiased non-zero rates c_k / g_k over junctions with g_k ≥ 0.25
+   (falling back to all non-zero junctions if none have g_k ≥ 0.25; root-mean-square
+   instead if the largest rate exceeds 50× the median).
+4. Expected count per junction: expected_k = baseline × g_k.
+   Splice competition: for a junction that shares a donor or acceptor with another
+   annotated junction, expected_k = max(expected_k, median count of its competitors)
+   (or competitor median directly for single-junction transcripts).
+5. Per-junction z-score and penalty score:
+   z_k = (c_k − expected_k) / (sqrt(expected_k + φ × expected_k²) + 1e-6)
    φ = --junction_completeness_overdispersion (default: 0.05; halved at splice competitors)
-6. Combine the z-scores (weights 0.6 / 0.3 / 0.1). Severity is amplified when several
-   junctions have z < −2, and the result is never more lenient than the worst junction.
-7. If the worst junction is below its expectation:
-   penalty = ((observed + 0.1) / (expected + 0.1))^e
-   e rises from 0.2 (z ≥ −1.5) to 1.0 (z ≤ −6); otherwise penalty = 1
+   score_k = ((c_k + 0.1) / (expected_k + 0.1))^e(z_k) if c_k < expected_k else 1
+   e(z) rises smoothly from 0.2 (z ≥ −1.5) to 1.0 (z ≤ −6).
+6. Rank junctions by score_k (ties broken by z_k), take the three worst, and combine their
+   z-scores (weights 0.6 / 0.3 / 0.1, amplified when several have z < −2, never more
+   lenient than the worst).
+7. Apply combined z to the worst-scoring junction:
+   penalty = max(((c_worst + 0.1) / (expected_worst + 0.1))^e(z_comb), min_score)
 ```
 
 **Final penalty range:** from `--junction_completeness_min_score` (default 0.0001) to 1.0.
 
-Set `--library_type` (`dT`, `polyA`, `random` or `none`) to match the protocol. The run exits if `--terminal_relax` is given without it, and `none` disables terminal modeling.
+**Legacy mode (`--no_coverage_profile`):** disables the empirical profile and runs the 0.2.0 flat median model, with optional parametric `--terminal_relax` (requiring `--library_type` `dT`/`polyA`/`random`/`none` and `--terminal_recovery_rate`, default 2).
 
 ### 4. Subset Isoform Penalty (`--use_subset_penalty`)
 
@@ -296,12 +306,13 @@ Resolves ambiguity between fragment isoforms and complete transcripts. During pr
 
 ```
 For each subset transcript s with reads:
-1. For each other transcript sharing s's junctions, estimate a per-junction baseline
-   from its independent junctions (those not in s): the mean of the junction reads
-   attributable to it, given its share of the current counts at each junction.
-2. Expected reads at s's junctions = sum of those baselines at each junction,
-   multiplied by --subset_evidence_threshold (default: 1.25).
-3. z = (observed − expected) / sqrt(expected + φ_eff × expected²)
+1. For each other transcript t sharing s's junctions, estimate a debiased per-junction rate
+   from t's independent junctions (those not in s): sum of junction reads attributable to t
+   divided by sum of its profile weights g_sub = max(g, 0.15) over those independent junctions
+   (g_sub = 1 under --no_coverage_profile).
+2. Expected reads at s's shared junctions = sum over contributors t and shared junctions j
+   of rate_t × g_sub(t, j), multiplied by --subset_evidence_threshold (default: 1.25).
+3. z = (observed − expected) / (sqrt(expected + φ_eff × expected²) + 1e-6)
    φ_eff scales --subset_penalty_overdispersion (default: 0.1) up where expected
    coverage per junction is low.
 4. z < 0       → penalty = --subset_penalty_min (default: 0.001)
@@ -505,7 +516,7 @@ Where `p[source]` is the proportion of transcript `t`'s count from each equivale
 
 ### Group-Level Metrics (Gene/TE Subfamily)
 
-These are computed with `--calculate_group_confidence`, which requires `--output_confidence`. For a group `G` with expressed members `{t₁, ..., tₙ}` and counts `{c₁, ..., cₙ}`, a bar denotes an expression-weighted mean over members, `x̄ = Σᵢ(cᵢ × xᵢ) / Σᵢ(cᵢ)`.
+These are computed with `--output_confidence` (since 0.3.0 it includes group confidence; `--calculate_group_confidence` is no longer needed). For a group `G` with expressed members `{t₁, ..., tₙ}` and counts `{c₁, ..., cₙ}`, a bar denotes an expression-weighted mean over members, `x̄ = Σᵢ(cᵢ × xᵢ) / Σᵢ(cᵢ)`.
 
 #### 1. Group Distinguishability
 
@@ -554,18 +565,23 @@ This score answers: "How much of this gene's quantification is potentially conta
 
 ---
 
-## Long-Read Data (Experimental)
+## Long-Read RNA-seq
 
-> **Experimental.** Long-read quantification has been checked for correctness on ONT libraries. Its accuracy against dedicated long-read quantifiers has not been established.
+Starting in 0.3.0, `--long_read` selects a dedicated Rust BAM scanner (`bam_processing_lr.rs`, `LONG_READ_RULE = "lr_v2"`) separate from the short-read scanner (`bam_processing.rs`). It exists only in majec-core; there is no pure-Python long-read path. See [Long-Read Validation](long_read_validation.md) for full benchmarks across ONT direct RNA, ONT cDNA, PacBio Iso-Seq/HiFi, and joint gene+TE datasets.
 
-MAJEC reads alignment multiplicity from the `NH` tag. minimap2 does not write `NH`, so for such BAMs the compiled builder (majec-core) can **derive multiplicity from read names**:
+- **Dual-backend streaming or buffering.** If the BAM header promises grouping by read name (`SO:queryname`, or `GO:query` on an unsorted file such as minimap2's raw output; `GO:query` is ignored under `SO:coordinate`), the scanner flushes each read as soon as its alignments end (`O(1)` scan memory) and checks that each group holds exactly one primary alignment, stopping with an error otherwise. Other BAMs are buffered compactly (interned equivalence-class and junction ids, 128-bit read-name hashes). All accumulators are integers, so both backends give bit-identical results. Reads named `*` are counted on their own.
+- **Per-alignment preprocessing and candidate matching:**
+  - CIGAR aligned blocks separated by insertions or deletions up to `--lr_indel_merge` (`20 bp`) are merged before overlap and containment checks.
+  - Under `--strandedness 0`, `minimap2`'s `ts:A` (or `XS:A`) splice-motif orientation tag is used per spliced alignment to infer transcript strand, automatically falling back to unstranded matching when no strand-matched candidate exists (disable with `--no_lr_ts_strand`).
+  - Observed splice junctions are snapped to annotated junctions within `±--lr_junc_slop` (`±5 bp`, strand-aware `O(1)` exact + `O(log J)` binary search).
+  - Exon containment uses asymmetric bounds: `±--lr_junc_slop` (`±5 bp`) at internal splice boundaries and `±--lr_term_slop` (`±50 bp`) at outer 5′/3′ transcript ends (requiring genuine overlap with the outer exon).
+  - Optional `--lr_fsm_prefer` restricts spliced reads to Full-Splice-Match transcripts when at least one candidate transcript's complete intron chain matches the read's junction chain.
+  - `--lr_te_min_frac` (default `0.25` under `--long_read`) filters out TE candidates covering less than that fraction of the read's aligned bases, preventing long genic/intronic reads from spraying onto short embedded TEs while keeping autonomous short and full-length TE transcripts.
+- **Secondary filtering and junction tallying.** By default under `--long_read`, `--lr_max_edit_diff` (`3.0`; pass `-1` to disable) retains secondary alignments whose intron-free effective edit count `E(a) = de_a · L_max + 0.2 · max(0, 0.90 · L_max − gc_len_a)` is within the specified margin of the read's best alignment (`L_max` = max gap-compressed aligned length across the read's alignments, computed directly from CIGAR `M/=/X` bases plus `I`/`D` gap-open events). Using `de_a · L_max` preserves full diagnostic SNP sensitivity on long 6 kb `L1HS` paralogs (where rate-based `de:f` dilutes SNPs by `1/L`) without inheriting `minimap2`'s raw-`AS` intron-opening penalty (which otherwise favors intronless processed pseudogenes over spliced host genes), while the `0.90 · L_max` slack avoids rewarding 10–30 bp poly(A) extensions into pseudogenes and rejects heavily clipped partial hits. Optional `--lr_max_de_diff` (rate-based `de:f` margin), `--lr_score_ratio`, and `--lr_min_mapq` are also supported; `de:f`-based filters are skipped automatically with a log notice when `de:f` is absent (e.g. `pbmm2`). The filters compare every mapped primary and secondary alignment of the read, including ones on unannotated loci, so "best" means best over all loci the aligner reported. After filtering, the read's NH is its number of surviving alignments, annotated or not (as STAR's NH counts every locus for short reads), and its annotated splice junctions are tallied weighted `1 / NH` for 0.3.0's empirical coverage-profile priors. A read with exactly one surviving alignment that hits annotation is unique, even when unannotated alignments (an unannotated paralog, or an alt-haplotype copy of the same locus) also survive: those carry no candidates, so the read's whole mass and its isoform ambiguity stay with the one annotated locus, where the unique-read EM and its coverage priors resolve them. A read with several annotated survivors is a multimapper whose EqC holds their candidates; one whose survivors all miss annotation counts as no feature. This differs from the short-read path, which routes by the NH tag: there a read with NH > 1 is a multimapper even if only one of its loci is annotated.
+- **Molecule-count TPM.** `--long_read` sets uniform effective length (`1,000 bp`) unless overridden by `--mean_fragment_length` or `--frag_stats_dir`, so `--output_tpm` reports exact CPM (`TPM = CPM`).
 
-- **Switching it on.** `--derive_multiplicity auto` (default) turns derive mode on only if none of the first 10,000 mapped records carries `NH`, so short-read runs are unaffected. `on` forces it and `off` disables it.
-- **Buffering.** In derive mode, every primary and secondary alignment that overlaps an annotated feature is buffered under its read name. Each is stored with its candidate set (built by the same rules as above), alignment score (`AS`) and MAPQ. The BAM is treated as single-end.
-- **Classification.** At the end of the scan, each read is classified:
-  - If `--lr_score_ratio` is above 0, only alignments scoring within that fraction of the read's best `AS` are kept. The default, 0, keeps every reported alignment. Raising it hands each read to its top-scoring locus, which on noisy long reads can move reads between a gene and its pseudogene copies.
-  - A read with one surviving alignment is unique. It is subject only to `--lr_min_mapq` (default 0, off), not to the short-read MAPQ ≥ 30 rule.
-  - A read with several surviving alignments becomes one multimapper EqC entry (the union of their candidate sets), with no MAPQ filter. The EM resolves it.
-- **TPM.** No fragment-length distribution is measured, so TPM uses annotated lengths unless `--mean_fragment_length` is given.
+### Deprecated: `--derive_multiplicity` (no-`NH` BAMs without `--long_read`)
 
-These options need majec-core. The pure-Python builder (pysam) refuses `--derive_multiplicity on`, `--lr_score_ratio` and `--lr_min_mapq` rather than ignoring them. If more than 1% of primary alignments lack `NH`, it logs a warning: those reads are counted as unique mappers and their secondary alignments are discarded.
+When `--long_read` is not set, `--derive_multiplicity auto` (default) switches on read-name multiplicity derivation in the short-read scanner only if none of the first 10,000 mapped records carries `NH` (`on` forces it; `off` disables it). That path uses short-read containment/junction rules and annotated-length TPM; use `--long_read` for ONT and PacBio datasets. It is deprecated in 0.3.0 and will be removed in 0.4.0, together with `--derive_multiplicity`; it logs a deprecation warning when it switches on.
+
+Both `--long_read` and `--derive_multiplicity on` require `majec-core`. The pure-Python builder (`pysam`) stops with an error rather than ignoring these options; if more than 1% of primary alignments lack `NH` without those options, it logs a warning that those reads are counted as unique mappers and their secondary alignments are discarded.

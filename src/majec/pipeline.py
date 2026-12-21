@@ -6,6 +6,7 @@ import argparse
 import pandas as pd
 import os
 import sys
+import shutil
 import tempfile
 from collections import defaultdict
 import multiprocessing
@@ -15,6 +16,7 @@ import numpy as np
 import gc
 import logging
 import shlex
+import importlib.util
 import pickle
 import traceback
 import gzip
@@ -24,15 +26,20 @@ from datetime import datetime, timezone
 # --- Helper Functions ---
 
 from majec.utils.confidence_utils import (
+    build_locus_group_arrays,
     calculate_confidence_metrics,
     calculate_differential_confidence_parallel,
+    calculate_entropy_confidence_streaming,
     track_assignment_entropy_parallel,
     process_and_save_sample_outputs,
     analyze_competition_patterns,
     decode_transcript_ids,
 )
 from majec.utils.group_confidence import (
+    build_group_csr_index,
+    compute_sample_group_confidence_df,
     run_group_confidence_from_pipeline_parallel_optimized,
+    write_group_confidence_outputs,
 )
 
 from majec.utils.junctions import (
@@ -41,17 +48,32 @@ from majec.utils.junctions import (
     calculate_junction_completeness_position_aware_optimized,
     calculate_subset_penalties_holistic,
 )
+from majec.utils.junction_profile import (
+    build_junction_csr,
+    extract_junction_counts_array,
+    fit_coverage_profile,
+    calculate_completeness_profile,
+    calculate_subset_penalties_profile,
+    rust_junction_priors_available,
+)
 
 from majec import __version__ as MAJEC_VERSION
 from majec.utils.cache import PipelineCache
 from majec.eqc_builder_rust import (
     run_junction_eqc_builder,
+    DERIVE_MULTIPLICITY_DEPRECATED,
     RUST_AVAILABLE,
+    LONG_READ_RULE,
+    rust_long_read_available,
     builder_provenance,
+    core_incompatibility,
+    ensure_rust_exon_index,
+    prepare_junction_unstranded_for_rust,
 )
 
 from majec.utils.pipeline_utils import (
     setup_logging,
+    encode_eqc_groups_for_em,
     standard_em_step,
     grouped_momentum_acceleration,
     adaptive_convergence_check,
@@ -59,6 +81,14 @@ from majec.utils.pipeline_utils import (
     calculate_effective_length_distributional,
     calculate_effective_length_empirical,
     fragment_hist_moments,
+    correct_transcript_lengths,
+)
+from majec.sample_qc import (
+    TE_CTX_NAMES,
+    build_and_write_sample_qc,
+    build_gene_body_spans,
+    classify_te_genomic_context,
+    extract_scan_qc_stats,
 )
 
 # Global variables for multiprocessing workers
@@ -78,6 +108,14 @@ _te_map = None
 _exon_index = None
 _junction_unstranded = None
 
+# Precomputed read-only acceleration structures (shared via CoW on fork)
+_transcript_lengths_arr = None
+_locus_group_arrays = None
+_group_csr = None
+_gene_to_transcripts_map = None
+_junction_csr = None
+_te_feature_mask = None
+
 
 def init_worker(
     int_to_string_map,
@@ -94,6 +132,12 @@ def init_worker(
     te_map,
     exon_index,
     junction_unstranded,
+    transcript_lengths_arr=None,
+    locus_group_arrays=None,
+    group_csr=None,
+    gene_to_transcripts_map=None,
+    junction_csr=None,
+    te_feature_mask=None,
 ):
     """Initialize worker process with ALL read-only mappings."""
     global _int_to_string_map, _string_to_int_map
@@ -102,6 +146,8 @@ def init_worker(
     global _subset_relationships, _splice_competitor_map
     global _transcript_expected_junctions, _gene_map, _te_map
     global _exon_index, _junction_unstranded
+    global _transcript_lengths_arr, _locus_group_arrays, _group_csr, _gene_to_transcripts_map
+    global _junction_csr, _te_feature_mask
 
     _int_to_string_map = int_to_string_map
     _string_to_int_map = string_to_int_map
@@ -115,8 +161,20 @@ def init_worker(
     _transcript_expected_junctions = transcript_expected_junctions
     _gene_map = gene_map
     _te_map = te_map
-    _exon_index = exon_index
-    _junction_unstranded = junction_unstranded
+    if exon_index is not None:
+        _exon_index = ensure_rust_exon_index(exon_index)
+    else:
+        _exon_index = None
+    if junction_unstranded is not None:
+        _junction_unstranded = prepare_junction_unstranded_for_rust(junction_unstranded)
+    else:
+        _junction_unstranded = None
+    _transcript_lengths_arr = transcript_lengths_arr
+    _locus_group_arrays = locus_group_arrays
+    _group_csr = group_csr
+    _gene_to_transcripts_map = gene_to_transcripts_map
+    _junction_csr = junction_csr
+    _te_feature_mask = te_feature_mask
 
 
 def init_worker_downstream(
@@ -126,9 +184,15 @@ def init_worker_downstream(
     te_map,
     junction_int_to_string_map,
     transcript_info,
+    transcript_lengths_arr=None,
+    locus_group_arrays=None,
+    group_csr=None,
+    gene_to_transcripts_map=None,
 ):
     """Initialize worker with data for EM, confidence, and final report writing."""
-    global _int_to_string_map, _string_to_int_map, _gene_map, _te_map, _junction_int_to_string_map, _transcript_info
+    global _int_to_string_map, _string_to_int_map, _gene_map, _te_map
+    global _junction_int_to_string_map, _transcript_info
+    global _transcript_lengths_arr, _locus_group_arrays, _group_csr, _gene_to_transcripts_map
 
     _int_to_string_map = int_to_string_map
     _string_to_int_map = string_to_int_map
@@ -136,11 +200,71 @@ def init_worker_downstream(
     _te_map = te_map
     _junction_int_to_string_map = junction_int_to_string_map
     _transcript_info = transcript_info
+    _transcript_lengths_arr = transcript_lengths_arr
+    _locus_group_arrays = locus_group_arrays
+    _group_csr = group_csr
+    _gene_to_transcripts_map = gene_to_transcripts_map
+
+
+def _prepare_map_agg_plan(id_map, n_rows):
+    """Build and cache (valid_loci, codes, uniques) for 0-ULP fast aggregation on 0..n_rows-1."""
+    cached = id_map.attrs.get("_agg_plan")
+    if cached is not None and cached[0] == n_rows:
+        return cached[1], cached[2], cached[3]
+
+    if id_map.empty:
+        return None, None, None
+
+    loci = id_map["LocusID"].to_numpy(dtype=np.int64, copy=False)
+    agg = id_map["AggregateID"].to_numpy()
+    valid = (loci >= 0) & (loci < n_rows)
+    if not np.any(valid):
+        id_map.attrs["_agg_plan"] = (n_rows, None, None, None)
+        return None, None, None
+
+    v_loci = loci[valid]
+    v_agg = agg[valid]
+
+    if len(v_loci) > 1 and not bool(np.all(np.diff(v_loci) > 0)):
+        # Sort ascending and deduplicate keeping last to match df[mask] + set_index.to_dict()
+        dedup = pd.DataFrame({"LocusID": v_loci, "AggregateID": v_agg}).drop_duplicates(
+            subset="LocusID", keep="last"
+        )
+        dedup = dedup.sort_values("LocusID", kind="mergesort")
+        v_loci = dedup["LocusID"].to_numpy(dtype=np.int64)
+        v_agg = dedup["AggregateID"].to_numpy()
+
+    codes, uniques = pd.factorize(v_agg, sort=True)
+    uniques_idx = pd.Index(uniques)
+    id_map.attrs["_agg_plan"] = (n_rows, v_loci, codes, uniques_idx)
+    return v_loci, codes, uniques_idx
 
 
 #####. string -> int & int -> string mapping functions #####
 def _aggregate_by_map(df, id_map):
     """Aggregate a DataFrame's rows using a LocusID -> AggregateID mapping."""
+    if df.empty or id_map is None or id_map.empty:
+        return pd.DataFrame()
+
+    idx = df.index
+    n_rows = len(idx)
+    if (
+        n_rows > 0
+        and idx.dtype in ["int64", "int32"]
+        and idx[0] == 0
+        and idx[-1] == n_rows - 1
+        and (
+            (isinstance(idx, pd.RangeIndex) and idx.start == 0 and idx.step == 1)
+            or np.array_equal(idx.to_numpy(), np.arange(n_rows))
+        )
+    ):
+        v_loci, codes, uniques_idx = _prepare_map_agg_plan(id_map, n_rows)
+        if v_loci is None:
+            return pd.DataFrame()
+        res = df.iloc[v_loci].groupby(codes, sort=True).sum()
+        res.index = uniques_idx
+        return res
+
     mask = df.index.isin(id_map["LocusID"].values)
     if mask.sum() == 0:
         return pd.DataFrame()
@@ -163,45 +287,130 @@ def _aggregate_genes_and_tes(df, gene_map, te_map):
     return pd.DataFrame()
 
 
-def write_te_locus_coordinates(transcript_info, int_to_string, te_map, prefix):
+def write_te_locus_coordinates(
+    transcript_info, int_to_string, te_map, prefix, te_context_codes=None
+):
     """Write genomic coordinates for each individual TE locus.
 
     Produces {prefix}_TE_locus_coordinates.tsv with one row per TE locus
-    (feature_type == 'te'), giving chr/start/end/strand and the composite
-    name:family:class subfamily it aggregates into. Lets reviewers locate
+    (feature_type == 'te'), giving chr/start/end/strand, the composite
+    name:family:class subfamily it aggregates into, and (when provided) its
+    genomic context relative to annotated genes. Lets reviewers locate
     each individual TE in the genome. Returns the output path, or None if
     there are no TE loci.
     """
     if te_map is None or transcript_info is None:
         return None
 
+    has_ctx = te_context_codes is not None and len(te_context_codes) > 0
     subfamily_by_locus = dict(zip(te_map["LocusID"], te_map["AggregateID"]))
     rows = []
     for tid_int, info in transcript_info.items():
         if info.get("feature_type") != "te":
             continue
-        rows.append(
-            {
-                "locus_id": int_to_string[tid_int],
-                "chr": info.get("chr"),
-                "start": info.get("start"),
-                "end": info.get("end"),
-                "strand": info.get("strand"),
-                "subfamily": subfamily_by_locus.get(tid_int, ""),
-            }
-        )
+        row = {
+            "locus_id": int_to_string[tid_int],
+            "chr": info.get("chr"),
+            "start": info.get("start"),
+            "end": info.get("end"),
+            "strand": info.get("strand"),
+            "subfamily": subfamily_by_locus.get(tid_int, ""),
+        }
+        if has_ctx:
+            code = (
+                int(te_context_codes[tid_int])
+                if 0 <= tid_int < len(te_context_codes)
+                else 0
+            )
+            row["genomic_context"] = TE_CTX_NAMES.get(code, "")
+        rows.append(row)
 
     if not rows:
         return None
 
     path = f"{prefix}_TE_locus_coordinates.tsv"
-    coord_df = pd.DataFrame(
-        rows, columns=["locus_id", "chr", "start", "end", "strand", "subfamily"]
-    )
+    columns = ["locus_id", "chr", "start", "end", "strand", "subfamily"]
+    if has_ctx:
+        columns.append("genomic_context")
+    coord_df = pd.DataFrame(rows, columns=columns)
     coord_df = coord_df.sort_values(["chr", "start", "end"]).reset_index(drop=True)
     coord_df.to_csv(path, sep="\t", index=False)
     logging.info(f"TE locus coordinates saved to: {path} ({len(coord_df)} loci)")
     return path
+
+
+def _extract_per_junction_counts(junction_metrics):
+    """Deduplicate per-junction counts across transcript junction_metrics."""
+    per_junction = {}
+    if junction_metrics:
+        for m in junction_metrics.values():
+            obs = m.get("observed_junctions")
+            if obs:
+                per_junction.update(obs)
+    return per_junction
+
+
+def write_junction_counts(cached_results, sample_names, junction_int_to_string, prefix):
+    """Write {prefix}_junction_counts.tsv: annotated junction x sample.
+
+    The values are the junction counts the priors used: once per fragment,
+    weighted 1/NH (per alignment when multiplicity was derived from read names).
+    Rows are the junctions observed in at least one sample, keyed by the
+    annotation's junction ID, chrom:A-B:strand in the GTF's 1-based coordinates:
+    A is the end of the exon on the left (lower coordinate) and B the start of the
+    exon on the right, whatever the strand. Written by every run; majec_build_db
+    loads it into the junction_counts table.
+    """
+    columns = {}
+    for sample in sample_names:
+        entry = cached_results.get(sample) or {}
+        if "per_junction_counts" in entry:
+            columns[sample] = entry["per_junction_counts"]
+        else:
+            columns[sample] = _extract_per_junction_counts(
+                entry.get("junction_metrics")
+            )
+    df = pd.DataFrame(columns, columns=list(sample_names)).fillna(0.0)
+    df.index = [junction_int_to_string[j] for j in df.index]
+    df.index.name = "junction_id"
+    path = f"{prefix}_junction_counts.tsv"
+    df.sort_index().round(6).to_csv(path, sep="\t")
+    logging.info(
+        f"Junction counts saved to: {path} ({len(df):,} junctions x {df.shape[1]} samples)"
+    )
+    return path
+
+
+FRAG_STATS_DIR_DEPRECATED = (
+    "--frag_stats_dir is deprecated and will be removed in 0.4.0. For paired-end "
+    "data the pipeline measures the fragment-length distribution during the BAM "
+    "scan (drop the flag); for single-end data use --mean_fragment_length."
+)
+
+
+def _missing_eqc_builder():
+    """None if a BAM can be scanned, else why not. The compiled builder
+    (majec-core) or pysam is enough; majec-core needs no pysam. Checked at
+    startup: otherwise a missing builder surfaces only after the annotation has
+    loaded, as a per-sample failure."""
+    if RUST_AVAILABLE or importlib.util.find_spec("pysam") is not None:
+        return None
+    return (
+        "majec_run_pipeline needs an EqC builder to read BAMs, and neither is "
+        "installed: install majec-core (pip install 'majec[rust]', the fast "
+        "compiled builder) or pysam (mamba install -c bioconda pysam, or pip "
+        "install pysam)."
+    )
+
+
+def _prior_tracking_enabled(args):
+    """Prior tracking feeds only the prior-adjustment report, which is written with
+    --output_confidence or --verbose_output. Since 0.3.0 tracking never changes the
+    counts, so it is skipped whenever the report is not wanted."""
+    return bool(
+        getattr(args, "output_confidence", False)
+        or getattr(args, "verbose_output", False)
+    )
 
 
 def _apply_bulk_updates(target_df, updates):
@@ -232,8 +441,19 @@ def load_preprocessed_annotations(annotation_file):
     with gzip.open(annotation_file, "rb") as f:
         annotation_data = pickle.load(f)
 
+    n_fixed, n_unfixed = correct_transcript_lengths(annotation_data)
     metadata = annotation_data["metadata"]
     logging.info(f"  Loaded annotations for {metadata['n_transcripts']:,} transcripts")
+    if n_fixed:
+        logging.info(
+            f"  Transcript lengths: added one base per exon to {n_fixed:,} transcripts "
+            "(annotation built before 0.3.0, which stored lengths one base short per "
+            "exon; affects TPM only)"
+        )
+    if n_unfixed:
+        logging.warning(
+            f"  {n_unfixed:,} transcripts have no exon count; their lengths stay as stored"
+        )
     logging.info(f"  Gene GTF: {os.path.basename(metadata['gene_gtf'])}")
     if metadata["te_gtf"]:
         logging.info(f"  TE GTF: {os.path.basename(metadata['te_gtf'])}")
@@ -261,6 +481,8 @@ def load_preprocessed_annotations(annotation_file):
                 "AggregateID": annotation_data["te_map"]["AggregateID"],
             }
         )
+        if annotation_data.get("te_context_codes") is not None:
+            te_map.attrs["te_context_codes"] = annotation_data["te_context_codes"]
 
     # Format junction map for compatibility
     junction_map = None
@@ -423,28 +645,53 @@ def prepare_length_vector(
     --frag_stats_dir and --mean_fragment_length remain as explicit overrides so
     older runs stay reproducible.
     """
-    # Create a Series of annotated lengths ONLY for the active transcripts
-
     logging.info(f"[{sample_name}] getting transcript lengths.")
-    all_transcript_lengths = {
-        tid: info.get("transcript_length", 1) for tid, info in transcript_info.items()
-    }
+    active_arr = np.asarray(active_transcript_ids, dtype=np.int64)
 
-    logging.info(f"[{sample_name}] getting active lengths.")
-    active_lengths_map = {
-        tid: all_transcript_lengths[tid]
-        for tid in active_transcript_ids
-        if tid in all_transcript_lengths
-    }
+    # In --long_read mode, full-length reads represent ~1 read per molecule
+    # regardless of transcript length, so dividing by transcript length distorts
+    # molar abundance. Return a uniform 1 kb effective length (TPM == CPM) unless
+    # the user explicitly supplied a fragment-length override.
+    if (
+        getattr(args, "long_read", False)
+        and not args.frag_stats_dir
+        and not args.mean_fragment_length
+    ):
+        logging.info(
+            f"[{sample_name}] Long-read mode: using uniform effective length for TPM "
+            f"(1 read = 1 molecule, equivalent to CPM)."
+        )
+        return pd.Series(
+            np.full(len(active_arr), 1000.0, dtype=np.float64), index=active_arr
+        )
+    if (
+        _transcript_lengths_arr is not None
+        and transcript_info is not None
+        and len(transcript_info) == len(_transcript_lengths_arr)
+        and (
+            len(active_arr) == 0
+            or (active_arr[0] >= 0 and active_arr[-1] < len(_transcript_lengths_arr))
+        )
+    ):
+        logging.info(f"[{sample_name}] getting active lengths.")
+        annotated_lengths = pd.Series(
+            _transcript_lengths_arr[active_arr], index=active_arr
+        )
+    else:
+        all_transcript_lengths = {
+            tid: info.get("transcript_length", 1)
+            for tid, info in transcript_info.items()
+        }
+        logging.info(f"[{sample_name}] getting active lengths.")
+        active_lengths_map = {
+            tid: all_transcript_lengths[tid]
+            for tid in active_transcript_ids
+            if tid in all_transcript_lengths
+        }
+        annotated_lengths = pd.Series(active_lengths_map)
 
-    annotated_lengths = pd.Series(active_lengths_map)
-
-    # Return variable with the fallback value
     length_vector = annotated_lengths
 
-    # Try to get a more accurate effective length.  An explicit CLI source wins
-    # over the measured histogram so a run can be reproduced against the old
-    # numbers; without one, the histogram is used.
     frag_mean, frag_sd = None, None
     if args.frag_stats_dir:
         if frag_hist:
@@ -463,7 +710,6 @@ def prepare_length_vector(
             if not os.path.exists(stats_file_path):
                 raise FileNotFoundError(f"Required file not found: {stats_file_path}")
 
-            # Parse the correctly-identified stats file
             frag_mean, frag_sd = parse_cDNA_fragment_stats_json(stats_file_path)
         except FileNotFoundError as e:
             logging.error(f"ERROR: {e}")
@@ -473,11 +719,9 @@ def prepare_length_vector(
             )
 
     elif args.mean_fragment_length:
-        # This simpler case doesn't need the map, but won't provide an SD
         frag_mean = args.mean_fragment_length
         frag_sd = None
 
-    # 3. If we found data, calculate effective length and overwrite the fallback vector
     if frag_mean is not None:
         if frag_sd is not None:
             logging.info(
@@ -488,9 +732,8 @@ def prepare_length_vector(
                 f"[{sample_name}] Using fragment mean ({frag_mean:.2f}) for effective lengths."
             )
 
-        # Call the high-accuracy distributional function
         length_vector = calculate_effective_length_distributional(
-            annotated_lengths, frag_mean, frag_sd  # Pass the small, active set
+            annotated_lengths, frag_mean, frag_sd
         )
     elif frag_hist:
         n_frag, hist_mean, hist_sd = fragment_hist_moments(frag_hist)
@@ -506,9 +749,7 @@ def prepare_length_vector(
         logging.info(
             f"[{sample_name}] No fragment length info found. Using annotated transcript lengths for normalization."
         )
-        # No action needed, length_vector already holds the correct fallback
 
-    # 4. Final check for safety and return
     length_vector[length_vector <= 1] = 1
     return length_vector
 
@@ -528,6 +769,7 @@ def _build_pipeline_context(annotation_metadata):
         "te_map": _te_map,
         "exon_index": _exon_index,
         "junction_unstranded": _junction_unstranded,
+        "junction_csr": _junction_csr,
         "annotation_metadata": annotation_metadata,
     }
 
@@ -540,9 +782,15 @@ def _apply_priors_if_needed(
     pipeline_context,
     special_feature_counts_series,
     args,
+    return_summary=False,
 ):
     """Apply junction-informed priors if any evidence/penalty flags are active."""
-    if junction_evidence or args.use_tsl_penalty or args.use_junction_completeness:
+    if (
+        junction_evidence
+        or args.use_tsl_penalty
+        or args.use_junction_completeness
+        or getattr(args, "use_subset_penalty", False)
+    ):
         return create_junction_informed_priors_encoded_with_penalties(
             sample_name,
             initial_counts,
@@ -551,79 +799,9 @@ def _apply_priors_if_needed(
             pipeline_context,
             special_feature_counts_series,
             args,
+            return_summary=return_summary,
         )
-    return initial_counts
-
-
-def _process_sample_cached(
-    sample_name,
-    bam_path,
-    cache_manager,
-    cache_path,
-    pipeline_context,
-    shared_cache,
-    args,
-):
-    """Process a sample using cached EqC results."""
-    cache_data = cache_manager.load_sample_cache(cache_path)
-    logging.info(f"[{sample_name}] Using cached EqC results")
-
-    initial_unique_counts = cache_data["initial_unique_counts"]
-    unique_mapper_groups = cache_data["unique_mapper_groups"]
-    cached_junction_metrics = cache_data.get("junction_metrics", {})
-    special_feature_counts_series = pd.Series({})
-    special_feature_counts_series.name = sample_name
-
-    junction_evidence = {}
-    if cached_junction_metrics:
-        logging.info(
-            f"[{sample_name}] Calculating junction evidence from {len(cached_junction_metrics)} cached metrics"
-        )
-        junction_evidence = calculate_junction_evidence_from_metrics(
-            cached_junction_metrics,
-            _junction_map["junction_map"],
-            junction_weight=args.junction_weight,
-            decay_exponent=args.junction_decay_exponent,
-        )
-        logging.info(
-            f"[{sample_name}] Calculated evidence for {len(junction_evidence)} transcripts"
-        )
-
-    modified_unique_counts = _apply_priors_if_needed(
-        sample_name,
-        initial_unique_counts,
-        junction_evidence,
-        cached_junction_metrics,
-        pipeline_context,
-        special_feature_counts_series,
-        args,
-    )
-
-    shared_cache[sample_name] = {
-        "initial_unique_counts": initial_unique_counts,
-        "modified_unique_counts": modified_unique_counts,
-        "unique_mapper_groups": unique_mapper_groups,
-        "junction_evidence": junction_evidence,
-        "bam_path": bam_path,
-        "junction_metrics": cache_data.get("junction_metrics", {}),
-        "has_multimapper_data": cache_data.get("has_multimapper_data", False),
-        "initial_multimapper_counts": cache_data.get("initial_multimapper_counts"),
-        "multimapper_classes": cache_data.get("multimapper_classes"),
-        # Both are absent from caches written before the parser measured them;
-        # the consumers of each report the fallback rather than taking it silently.
-        "median_read_length": cache_data.get("median_read_length"),
-        "fragment_length_hist": cache_data.get("fragment_length_hist"),
-    }
-
-    logging.info(
-        f"[{sample_name}] Storing junction_metrics with "
-        f"{len(shared_cache[sample_name]['junction_metrics'])} entries in shared cache"
-    )
-    return (
-        modified_unique_counts[modified_unique_counts > 0].values,
-        sample_name,
-        cache_path,
-    )
+    return (initial_counts, None) if return_summary else initial_counts
 
 
 # --derive_multiplicity is a tri-state, not a flag: "off" has to be expressible
@@ -632,72 +810,144 @@ def _process_sample_cached(
 _DERIVE_MULTIPLICITY = {"auto": None, "on": True, "off": False}
 
 
-def _process_sample_fresh(
+def _load_or_build_sample_eqc_and_priors(
     sample_name,
     bam_path,
     pipeline_context,
-    shared_cache,
     cache_manager,
     annotation_metadata,
-    threads_per_worker,
-    temp_dir,
     args,
 ):
-    """Process a sample from scratch using the junction-aware EqC builder."""
+    """
+    Unified Stage 1 sample loader/scanner + prior calculator (replaces diverging
+    _process_sample_cached and _process_sample_fresh paths).
+    """
     sample_start_time = time.time()
     cache_path = None
+    raw_data = None
 
-    logging.info(f"  [{sample_name}] Starting EqC builder processing...")
-    eqc_start = time.time()
+    if cache_manager and not args.rebuild_cache:
+        valid, cand_cache_path, _ = cache_manager.is_cache_valid(
+            sample_name, bam_path, annotation_metadata, args
+        )
+        if valid:
+            try:
+                raw_data = cache_manager.load_sample_cache(cand_cache_path)
+                cache_path = cand_cache_path
+                logging.info(f"[{sample_name}] Using cached EqC results")
+            except Exception as e:
+                logging.warning(f"[{sample_name}] Failed to load cache: {e}")
+                traceback.print_exc()
+                raw_data = None
 
-    # Single-pass BAM scan replaces 3-pass featureCounts flow
-    eqc_result = run_junction_eqc_builder(
-        bam_path,
-        exon_index=_exon_index,
-        junction_unstranded=_junction_unstranded,
-        string_to_int=_string_to_int_map,
-        junction_map=_junction_map["junction_map"],
-        junction_int_to_string=_junction_int_to_string_map,
-        junction_string_to_int=_junction_string_to_int_map,
-        strandedness=args.strandedness,
-        paired_end=args.paired_end,
-        min_mapq=30,
-        sample_name=sample_name,
-        use_alignment_scoring=getattr(args, "use_alignment_scoring", False),
-        as_temperature=getattr(args, "as_temperature", 10.0),
-        derive_multiplicity=_DERIVE_MULTIPLICITY[
-            getattr(args, "derive_multiplicity", "auto")
-        ],
-        lr_score_ratio=getattr(args, "lr_score_ratio", 0.0),
-        lr_min_mapq=getattr(args, "lr_min_mapq", None),
-    )
+    if raw_data is None:
+        logging.info(f"  [{sample_name}] Starting EqC builder processing...")
+        eqc_start = time.time()
 
-    initial_unique_counts = eqc_result["initial_unique_counts"]
-    unique_mapper_groups = eqc_result["unique_mapper_groups"]
-    junction_metrics = eqc_result["junction_metrics"]
+        eqc_result = run_junction_eqc_builder(
+            bam_path,
+            exon_index=_exon_index,
+            junction_unstranded=_junction_unstranded,
+            string_to_int=_string_to_int_map,
+            junction_map=_junction_map["junction_map"],
+            junction_int_to_string=_junction_int_to_string_map,
+            junction_string_to_int=_junction_string_to_int_map,
+            strandedness=args.strandedness,
+            paired_end=args.paired_end,
+            min_mapq=30,
+            sample_name=sample_name,
+            use_alignment_scoring=getattr(args, "use_alignment_scoring", False),
+            as_temperature=getattr(args, "as_temperature", 10.0),
+            derive_multiplicity=_DERIVE_MULTIPLICITY[
+                getattr(args, "derive_multiplicity", "auto")
+            ],
+            lr_score_ratio=getattr(args, "lr_score_ratio", 0.0),
+            lr_min_mapq=getattr(args, "lr_min_mapq", None),
+            long_read=getattr(args, "long_read", False),
+            lr_junc_slop=getattr(args, "lr_junc_slop", 5),
+            lr_term_slop=getattr(args, "lr_term_slop", 50),
+            lr_indel_merge=getattr(args, "lr_indel_merge", 20),
+            lr_use_ts_strand=not getattr(args, "no_lr_ts_strand", False),
+            lr_fsm_prefer=getattr(args, "lr_fsm_prefer", False),
+            lr_max_de_diff=getattr(args, "lr_max_de_diff", None),
+            lr_max_edit_diff=(
+                None
+                if (
+                    not getattr(args, "long_read", False)
+                    or getattr(args, "lr_max_edit_diff", 3.0) is None
+                    or getattr(args, "lr_max_edit_diff", 3.0) < 0
+                )
+                else float(getattr(args, "lr_max_edit_diff", 3.0))
+            ),
+            lr_te_min_frac=(
+                getattr(args, "lr_te_min_frac", 0.25)
+                if getattr(args, "long_read", False)
+                else 0.0
+            ),
+            te_feature_mask=_te_feature_mask,
+            gene_bodies=(
+                build_gene_body_spans(_transcript_info)
+                if (
+                    RUST_AVAILABLE
+                    and not getattr(_exon_index, "has_gene_bodies", False)
+                )
+                else None
+            ),
+        )
 
-    # Extract median read length from EqC builder stats (Rust samples first 10K reads)
-    median_read_length = eqc_result.get("stats", {}).get("median_read_length", None)
+        stats = eqc_result.get("stats", {})
+        median_read_length = stats.get("median_read_length", None)
+        fragment_length_hist = stats.get("fragment_length_hist", None)
+        scan_qc_stats = extract_scan_qc_stats(stats)
 
-    # Fragment length distribution measured in cDNA space during the same scan,
-    # {length: weight}.  Consumed by prepare_length_vector for TPM effective
-    # lengths; empty for single-end libraries.
-    fragment_length_hist = eqc_result.get("stats", {}).get("fragment_length_hist", None)
+        eqc_elapsed = time.time() - eqc_start
+        logging.info(f"  [{sample_name}] EqC builder completed in {eqc_elapsed:.1f}s")
+        logging.info(
+            f"  [{sample_name}] Found {len(eqc_result['unique_mapper_groups']):,} unique equivalence groups, "
+            f"{len(eqc_result['multimapper_classes']):,} multi groups"
+        )
 
-    eqc_elapsed = time.time() - eqc_start
-    logging.info(f"  [{sample_name}] EqC builder completed in {eqc_elapsed:.1f}s")
-    logging.info(
-        f"  [{sample_name}] Found {len(unique_mapper_groups):,} unique equivalence groups, "
-        f"{len(eqc_result['multimapper_classes']):,} multi groups"
-    )
+        raw_data = {
+            "initial_unique_counts": eqc_result["initial_unique_counts"],
+            "unique_mapper_groups": eqc_result["unique_mapper_groups"],
+            "junction_metrics": eqc_result["junction_metrics"],
+            "has_multimapper_data": True,
+            "multimapper_classes": eqc_result["multimapper_classes"],
+            "initial_multimapper_counts": eqc_result["initial_multimapper_counts"],
+            "median_read_length": median_read_length,
+            "fragment_length_hist": fragment_length_hist,
+            "scan_qc_stats": scan_qc_stats,
+        }
 
-    special_feature_counts_series = pd.Series({})
-    special_feature_counts_series.name = sample_name
+        if not args.read_only_cache and cache_manager:
+            cache_key, key_factors = cache_manager.get_cache_key(
+                bam_path, annotation_metadata, args
+            )
+            cache_path = cache_manager.get_sample_cache_path(sample_name, cache_key)
+            cache_manager.save_sample_cache(
+                sample_name,
+                cache_key,
+                {
+                    "initial_unique_counts": raw_data["initial_unique_counts"],
+                    "unique_mapper_groups": raw_data["unique_mapper_groups"],
+                    "special_feature_counts": {},
+                    "junction_metrics": raw_data["junction_metrics"],
+                    "has_multimapper_data": True,
+                    "multimapper_classes": dict(raw_data["multimapper_classes"]),
+                    "initial_multimapper_counts": raw_data[
+                        "initial_multimapper_counts"
+                    ],
+                    "median_read_length": median_read_length,
+                    "fragment_length_hist": fragment_length_hist,
+                    "scan_qc_stats": scan_qc_stats,
+                },
+                key_factors,
+            )
 
-    # Junction evidence from metrics (same path as cached flow)
+    initial_unique_counts = raw_data["initial_unique_counts"]
+    junction_metrics = raw_data.get("junction_metrics", {})
+
     junction_evidence = {}
-    modified_unique_counts = initial_unique_counts
-
     if junction_metrics:
         junction_evidence = calculate_junction_evidence_from_metrics(
             junction_metrics,
@@ -709,118 +959,133 @@ def _process_sample_fresh(
             f"[{sample_name}] Calculated evidence for {len(junction_evidence)} transcripts"
         )
 
-        modified_unique_counts = _apply_priors_if_needed(
-            sample_name,
-            initial_unique_counts,
-            junction_evidence,
-            junction_metrics,
-            pipeline_context,
-            special_feature_counts_series,
-            args,
-        )
+    modified_unique_counts, prior_summary_stats = _apply_priors_if_needed(
+        sample_name,
+        initial_unique_counts,
+        junction_evidence,
+        junction_metrics,
+        pipeline_context,
+        None,
+        args,
+        return_summary=True,
+    )
 
-    # Save to disk cache — now includes multimapper data from the start
-    if not args.read_only_cache and cache_manager:
-        cache_key, key_factors = cache_manager.get_cache_key(
-            bam_path, annotation_metadata, args
-        )
-        cache_path = cache_manager.get_sample_cache_path(sample_name, cache_key)
-        cache_manager.save_sample_cache(
-            sample_name,
-            cache_key,
-            {
-                "initial_unique_counts": initial_unique_counts,
-                "unique_mapper_groups": unique_mapper_groups,
-                "special_feature_counts": {},
-                "junction_metrics": junction_metrics,
-                "has_multimapper_data": True,
-                "multimapper_classes": dict(eqc_result["multimapper_classes"]),
-                "initial_multimapper_counts": eqc_result["initial_multimapper_counts"],
-                "median_read_length": median_read_length,
-                "fragment_length_hist": fragment_length_hist,
-            },
-            key_factors,
-        )
-
-    shared_cache[sample_name] = {
+    sample_data = {
         "initial_unique_counts": initial_unique_counts,
         "modified_unique_counts": modified_unique_counts,
-        "unique_mapper_groups": unique_mapper_groups,
+        "unique_mapper_groups": raw_data["unique_mapper_groups"],
         "junction_evidence": junction_evidence,
         "bam_path": bam_path,
         "junction_metrics": junction_metrics,
-        "has_multimapper_data": True,
-        "initial_multimapper_counts": eqc_result["initial_multimapper_counts"],
-        "multimapper_classes": eqc_result["multimapper_classes"],
-        "median_read_length": median_read_length,
-        "fragment_length_hist": fragment_length_hist,
+        "has_multimapper_data": raw_data.get("has_multimapper_data", False),
+        "initial_multimapper_counts": raw_data.get("initial_multimapper_counts"),
+        "multimapper_classes": raw_data.get("multimapper_classes"),
+        "median_read_length": raw_data.get("median_read_length"),
+        "fragment_length_hist": raw_data.get("fragment_length_hist"),
+        "scan_qc_stats": raw_data.get("scan_qc_stats", {}),
     }
 
     total_elapsed = time.time() - sample_start_time
-    logging.info(f"  [{sample_name}] Total processing: {total_elapsed:.1f}s")
+    logging.info(f"  [{sample_name}] Stage 1 processing: {total_elapsed:.1f}s")
+    return sample_data, cache_path, prior_summary_stats
+
+
+def _stage1_worker(args_tuple):
+    """Stage 1 worker for multi-sample local-binning runs (no Manager IPC)."""
+    sample_idx, bam_path, args, temp_dir, cache_manager, annotation_metadata = (
+        args_tuple
+    )
+    sample_name = get_sample_name_from_bam(bam_path)
+    pipeline_context = _build_pipeline_context(annotation_metadata)
+
+    sample_data, cache_path, prior_summary_stats = _load_or_build_sample_eqc_and_priors(
+        sample_name,
+        bam_path,
+        pipeline_context,
+        cache_manager,
+        annotation_metadata,
+        args,
+    )
+
+    mod_arr = sample_data["modified_unique_counts"].to_numpy(
+        dtype=np.float64, copy=False
+    )
+    expr_array = mod_arr[mod_arr > 0].copy()
+    per_junction_counts = _extract_per_junction_counts(sample_data["junction_metrics"])
+    scan_qc_stats = sample_data.get("scan_qc_stats", {})
+
+    if cache_path and os.path.exists(cache_path):
+        # Reuse existing EqC cache on disk; stage only the prior-adjusted delta
+        delta_path = os.path.join(temp_dir, f"stage1_delta_{sample_idx}.pkl")
+        with open(delta_path, "wb") as fh:
+            pickle.dump(
+                {
+                    "modified_unique_counts": sample_data["modified_unique_counts"],
+                    "junction_evidence": sample_data["junction_evidence"],
+                },
+                fh,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        staging_info = ("cache_delta", cache_path, delta_path)
+    else:
+        full_path = os.path.join(temp_dir, f"stage1_full_{sample_idx}.pkl")
+        with open(full_path, "wb") as fh:
+            pickle.dump(sample_data, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        staging_info = ("temp_full", full_path, None)
+
+    del sample_data
+    gc.collect()
+
     return (
-        modified_unique_counts[modified_unique_counts > 0].values,
+        expr_array,
         sample_name,
         cache_path,
+        staging_info,
+        per_junction_counts,
+        prior_summary_stats,
+        scan_qc_stats,
     )
 
 
-def process_sample_for_caching_encoded(args_tuple):
-    """Process a single sample: use cache if valid, otherwise run EqC builder fresh."""
-    (
-        bam_path,
-        args,
-        temp_dir,
-        threads_per_worker,
-        shared_cache,
-        cache_manager,
-        annotation_metadata,
-    ) = args_tuple
-    sample_name = get_sample_name_from_bam(bam_path)
-
-    global _string_to_int_map, _junction_string_to_int_map
-    global _junction_map, _transcript_junction_order, _transcript_info
-    global _subset_relationships, _splice_competitor_map
-
-    pipeline_context = _build_pipeline_context(annotation_metadata)
-
-    # Try cache first
-    if cache_manager and not args.rebuild_cache:
-        valid, cache_path, cache_key = cache_manager.is_cache_valid(
-            sample_name, bam_path, annotation_metadata, args
+def _load_staged_sample_data(staging_info, cache_manager, bam_path):
+    """Load Stage 1 staged sample data and immediately unlink temporary files."""
+    mode = staging_info[0]
+    if mode == "cache_delta":
+        _, cache_path, delta_path = staging_info
+        cache_data = (
+            cache_manager.load_sample_cache(cache_path)
+            if cache_manager
+            else pickle.load(open(cache_path, "rb"))
         )
-        if valid:
-            try:
-                return _process_sample_cached(
-                    sample_name,
-                    bam_path,
-                    cache_manager,
-                    cache_path,
-                    pipeline_context,
-                    shared_cache,
-                    args,
-                )
-            except Exception as e:
-                logging.warning(f"[{sample_name}] Failed to load cache: {e}")
-                traceback.print_exc()
-
-    # Fresh processing
-    try:
-        return _process_sample_fresh(
-            sample_name,
-            bam_path,
-            pipeline_context,
-            shared_cache,
-            cache_manager,
-            annotation_metadata,
-            threads_per_worker,
-            temp_dir,
-            args,
-        )
-    except Exception as e:
-        logging.warning(f"    Failed to process {sample_name}: {e}")
-        traceback.print_exc()
-        return np.array([])
+        with open(delta_path, "rb") as fh:
+            delta = pickle.load(fh)
+        try:
+            os.unlink(delta_path)
+        except OSError:
+            pass
+        return {
+            "initial_unique_counts": cache_data["initial_unique_counts"],
+            "modified_unique_counts": delta["modified_unique_counts"],
+            "unique_mapper_groups": cache_data["unique_mapper_groups"],
+            "junction_evidence": delta["junction_evidence"],
+            "bam_path": bam_path,
+            "junction_metrics": cache_data.get("junction_metrics", {}),
+            "has_multimapper_data": cache_data.get("has_multimapper_data", False),
+            "initial_multimapper_counts": cache_data.get("initial_multimapper_counts"),
+            "multimapper_classes": cache_data.get("multimapper_classes"),
+            "median_read_length": cache_data.get("median_read_length"),
+            "fragment_length_hist": cache_data.get("fragment_length_hist"),
+            "scan_qc_stats": cache_data.get("scan_qc_stats", {}),
+        }
+    else:
+        _, full_path, _ = staging_info
+        with open(full_path, "rb") as fh:
+            sample_data = pickle.load(fh)
+        try:
+            os.unlink(full_path)
+        except OSError:
+            pass
+        return sample_data
 
 
 def _apply_junction_boosts(
@@ -864,29 +1129,34 @@ def _apply_tsl_penalties(
     if args.tsl_penalty_values:
         tsl_penalty_dict.update(args.tsl_penalty_values)
 
-    active_index = (
-        prior_tracking.index
-        if prior_tracking is not None
-        else modified_counts[modified_counts > 0].index
-    )
+    active_index = modified_counts[modified_counts > 0].index
+    tracked = set(prior_tracking.index) if prior_tracking is not None else set()
 
     if prior_tracking is not None:
         prior_tracking["tsl"] = "NA"
         prior_tracking["tsl_penalty"] = 1.0
 
-    penalized_count = 0
+    ids, levels, penalties = [], [], []
     for transcript_int in active_index:
         if transcript_int in transcript_info:
             tsl = transcript_info[transcript_int].get("tsl", "NA")
-            penalty = tsl_penalty_dict.get(tsl, tsl_penalty_dict.get("NA", 1.0))
+            ids.append(transcript_int)
+            levels.append(tsl)
+            penalties.append(tsl_penalty_dict.get(tsl, tsl_penalty_dict.get("NA", 1.0)))
+    penalties = np.array(penalties, dtype=float)
 
-            if prior_tracking is not None:
-                prior_tracking.loc[transcript_int, "tsl"] = tsl
-                prior_tracking.loc[transcript_int, "tsl_penalty"] = penalty
+    if tracked and ids:
+        keep = np.array([t in tracked for t in ids])
+        rows = [t for t, k in zip(ids, keep) if k]
+        prior_tracking.loc[rows, "tsl"] = [l for l, k in zip(levels, keep) if k]
+        prior_tracking.loc[rows, "tsl_penalty"] = penalties[keep]
 
-            if penalty < 1.0 and modified_counts[transcript_int] > 0:
-                modified_counts[transcript_int] *= penalty
-                penalized_count += 1
+    hit = [t for t, p in zip(ids, penalties) if p < 1.0]
+    penalized_count = len(hit)
+    if hit:
+        modified_counts.loc[hit] = (
+            modified_counts.loc[hit].to_numpy() * penalties[penalties < 1.0]
+        )
 
     if prior_tracking is not None:
         logging.info(
@@ -995,6 +1265,50 @@ def _build_completeness_updates(
     return updates
 
 
+def _is_dense_zero_index(series, n_total):
+    """Return True if a Series is densely indexed 0..n_total-1 in order."""
+    if len(series) != n_total or n_total == 0:
+        return False
+    idx = series.index
+    if isinstance(idx, pd.RangeIndex):
+        return idx.start == 0 and idx.step == 1 and idx.stop == n_total
+    return bool(
+        idx.is_monotonic_increasing
+        and idx.is_unique
+        and idx[0] == 0
+        and idx[-1] == n_total - 1
+    )
+
+
+def _multiply_series_at_ids(series, tids, factors, n_total):
+    """Multiply series values at unique integer transcript IDs by factors."""
+    if len(tids) == 0:
+        return
+    if _is_dense_zero_index(series, n_total):
+        arr = series.to_numpy(dtype=np.float64, copy=False)
+        if arr.flags.writeable:
+            arr[tids] *= factors
+            return
+    valid_mask = np.isin(tids, series.index.to_numpy())
+    if np.any(valid_mask):
+        v_ids = tids[valid_mask]
+        series.loc[v_ids] = (
+            series.loc[v_ids].to_numpy(dtype=np.float64) * factors[valid_mask]
+        )
+
+
+def _series_to_dense_array(series, n_total):
+    """Return a float64[n_total] view (zero-copy if densely indexed 0..n_total-1)."""
+    if _is_dense_zero_index(series, n_total):
+        return series.to_numpy(dtype=np.float64, copy=False)
+    arr = np.zeros(n_total, dtype=np.float64)
+    idx = series.index.to_numpy()
+    vals = series.to_numpy(dtype=np.float64, copy=False)
+    valid = (idx >= 0) & (idx < n_total)
+    arr[idx[valid]] = vals[valid]
+    return arr
+
+
 def _apply_completeness_penalties(
     sample_name,
     modified_counts,
@@ -1002,12 +1316,19 @@ def _apply_completeness_penalties(
     junction_metrics,
     pipeline_context,
     args,
+    jcsr=None,
+    j_counts=None,
+    coverage_profile=None,
 ):
-    """Step 3: Calculate and apply junction completeness penalties. Returns model_details."""
+    """Step 3: Calculate and apply junction completeness penalties.
+
+    Returns (model_details, comp_pen_spliced) when called with coverage_profile,
+    or model_details when called in legacy mode (for backward compatibility with
+    external callers).
+    """
     logging.info(f"[{sample_name}] Starting junction completeness calculations")
 
     if prior_tracking is not None:
-        # Initialize completeness columns
         completeness_defaults = {
             "n_expected_junctions": 0,
             "n_observed_junctions": 0,
@@ -1032,6 +1353,73 @@ def _apply_completeness_penalties(
         for col, default in completeness_defaults.items():
             prior_tracking[col] = default
 
+    if coverage_profile is not None and jcsr is not None and j_counts is not None:
+        penalties, _z_scores, stats, model_details = calculate_completeness_profile(
+            j_counts,
+            jcsr,
+            coverage_profile,
+            min_penalty=args.junction_completeness_min_score,
+            overdispersion=args.junction_completeness_overdispersion,
+            pseudocount=0.1,
+            track_details=(prior_tracking is not None),
+            detail_tids=(
+                prior_tracking.index.to_numpy() if prior_tracking is not None else None
+            ),
+        )
+
+        pen_mask = penalties < 1.0
+        n_penalized = int(pen_mask.sum())
+        if n_penalized > 0:
+            _multiply_series_at_ids(
+                modified_counts,
+                jcsr["tx_ids"][pen_mask],
+                penalties[pen_mask],
+                jcsr["n_total"],
+            )
+
+        if prior_tracking is not None:
+            if args.verbose_output:
+                stats_file = (
+                    f"{args.prefix}_{sample_name}_junction_completeness_stats.json"
+                )
+                with open(stats_file, "w") as f:
+                    json.dump(stats, f, indent=2)
+
+            logging.info(
+                f"[{sample_name}] Updating tracking data for {len(model_details)} transcripts..."
+            )
+            filtered_model_details = {
+                k: model_details[k] for k in prior_tracking.index if k in model_details
+            }
+            updates = _build_completeness_updates(
+                filtered_model_details, junction_metrics, pipeline_context
+            )
+            _apply_bulk_updates(prior_tracking, updates)
+            logging.info(f"[{sample_name}] Tracking updates complete")
+
+        logging.info(
+            f"    [{sample_name}] Junction completeness penalties: "
+            f"{n_penalized} transcripts"
+        )
+        logging.info(
+            f"    [{sample_name}]   Model: empirical coverage profile (score-sorted)"
+        )
+        logging.info(
+            f"    [{sample_name}]   Penalty severity - Mild: {stats['mild_penalty']}, "
+            f"Moderate: {stats['moderate_penalty']}, Severe: {stats['severe_penalty']}"
+        )
+
+        if prior_tracking is not None:
+            n_multi = sum(prior_tracking["n_worst_junctions"] > 1)
+            if n_multi > 0:
+                logging.info(
+                    f"    [{sample_name}]   Multi-junction penalties: {n_multi} transcripts "
+                    f"(considered up to {prior_tracking['n_worst_junctions'].max()} worst junctions)"
+                )
+            prior_tracking["post_completeness_count"] = modified_counts
+
+        return model_details or {}, penalties
+
     completeness_scores, stats, model_details = (
         calculate_junction_completeness_position_aware_optimized(
             junction_metrics,
@@ -1045,10 +1433,10 @@ def _apply_completeness_penalties(
             library_type=args.library_type,
             splice_competitor_map=pipeline_context.get("splice_competitor_map", {}),
             junction_map=pipeline_context["junction_map"]["junction_map"],
+            track_details=(prior_tracking is not None),
         )
     )
 
-    # Log terminal recovery usage
     if stats["terminal_recovery_used"] > 0:
         pct_recovery = (
             100 * stats["terminal_recovery_used"] / stats["complex_analyzed"]
@@ -1065,21 +1453,17 @@ def _apply_completeness_penalties(
         elif args.library_type == "random":
             logging.info(f"  Library type 'random': 3' dropout recovery enabled")
 
-    # Apply penalties to counts
-    penalized_count = 0
-    for transcript_int, details in model_details.items():
-        penalty = details.get("penalty", 1.0)
-        if penalty < 1.0:
-            modified_counts[transcript_int] *= penalty
-            penalized_count += 1
+    pen_ids = [t for t, d in model_details.items() if d.get("penalty", 1.0) < 1.0]
+    if pen_ids:
+        pen = np.array([model_details[t]["penalty"] for t in pen_ids])
+        modified_counts.loc[pen_ids] = modified_counts.loc[pen_ids].to_numpy() * pen
 
     if prior_tracking is not None:
-        # Save stats file
-        stats_file = f"{args.prefix}_{sample_name}_junction_completeness_stats.json"
-        with open(stats_file, "w") as f:
-            json.dump(stats, f, indent=2)
+        if args.verbose_output:
+            stats_file = f"{args.prefix}_{sample_name}_junction_completeness_stats.json"
+            with open(stats_file, "w") as f:
+                json.dump(stats, f, indent=2)
 
-        # Build and apply bulk tracking updates
         logging.info(
             f"[{sample_name}] Updating tracking data for {len(model_details)} transcripts..."
         )
@@ -1140,6 +1524,10 @@ def _apply_subset_penalties(
     special_feature_counts,
     pipeline_context,
     args,
+    jcsr=None,
+    j_counts=None,
+    coverage_profile=None,
+    comp_pen_spliced=None,
 ):
     """Step 4: Calculate and apply subset isoform penalties."""
     logging.info(f"    [{sample_name}] calculating subset penalties...")
@@ -1150,14 +1538,119 @@ def _apply_subset_penalties(
     )
 
     if prior_tracking is not None:
-        # Initialize subset columns
         for col, default in [
             ("is_subset", False),
             ("original_subset_penalty", 1.0),
             ("subset_z_score", np.nan),
             ("adjusted_subset_penalty", np.nan),
+            ("subset_penalty", 1.0),
         ]:
             prior_tracking[col] = default
+
+    if coverage_profile is not None and jcsr is not None and j_counts is not None:
+        mod_arr = _series_to_dense_array(modified_counts, jcsr["n_total"])
+        sub_pen, sub_z, sub_eval = calculate_subset_penalties_profile(
+            mod_arr,
+            j_counts,
+            jcsr,
+            coverage_profile,
+            min_penalty=args.subset_penalty_min,
+            subset_evidence_threshold=args.subset_evidence_threshold,
+            overdispersion=args.subset_penalty_overdispersion,
+            expression_scale_factor=float(expression_scale),
+        )
+
+        logging.info(
+            f"    [{sample_name}] Applying combined subset penalties with penalty combination..."
+        )
+
+        eval_idx = np.flatnonzero(sub_eval)
+        if len(eval_idx) > 0:
+            eval_tids = jcsr["sub_tx_id"][eval_idx]
+            p_sub = sub_pen[eval_idx]
+            z_sub = sub_z[eval_idx]
+
+            if comp_pen_spliced is not None:
+                sp = jcsr["tid_to_spliced"][eval_tids]
+                p_comp = np.where(sp >= 0, comp_pen_spliced[np.maximum(sp, 0)], 1.0)
+            elif model_details:
+                p_comp = np.array(
+                    [
+                        model_details.get(int(t), {}).get("penalty", 1.0)
+                        for t in eval_tids
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                p_comp = np.ones(len(eval_idx), dtype=np.float64)
+
+            has_comp = p_comp < 1.0
+            final_p = np.where(
+                has_comp, (np.minimum(p_comp, p_sub) + p_comp * p_sub) * 0.5, p_sub
+            )
+            adj = np.where(p_comp > 0.0, final_p / p_comp, final_p)
+
+            _multiply_series_at_ids(modified_counts, eval_tids, adj, jcsr["n_total"])
+
+            if prior_tracking is not None:
+                subset_updates = {
+                    k: {}
+                    for k in [
+                        "is_subset",
+                        "original_subset_penalty",
+                        "subset_z_score",
+                        "adjusted_subset_penalty",
+                        "subset_penalty",
+                        "penalty_combination_strategy",
+                    ]
+                }
+                tracked = set(prior_tracking.index)
+                for tid, ps, zs, fp, af, hc in zip(
+                    eval_tids.tolist(),
+                    p_sub.tolist(),
+                    z_sub.tolist(),
+                    final_p.tolist(),
+                    adj.tolist(),
+                    has_comp.tolist(),
+                ):
+                    if tid not in tracked:
+                        continue
+                    subset_updates["is_subset"][tid] = True
+                    subset_updates["original_subset_penalty"][tid] = ps
+                    if not np.isnan(zs):
+                        subset_updates["subset_z_score"][tid] = zs
+                    subset_updates["adjusted_subset_penalty"][tid] = fp
+                    subset_updates["subset_penalty"][tid] = af
+                    subset_updates["penalty_combination_strategy"][tid] = (
+                        "comb_completeness_subset" if hc else "subset_only"
+                    )
+
+                logging.info(f"    [{sample_name}] Applying subset penalty updates...")
+                _apply_bulk_updates(prior_tracking, subset_updates)
+                if subset_updates["penalty_combination_strategy"]:
+                    combo_counts = pd.Series(
+                        subset_updates["penalty_combination_strategy"]
+                    ).value_counts()
+                    logging.info(f"    [{sample_name}] Penalty combination strategies:")
+                    for strategy, count in combo_counts.items():
+                        logging.info(f"      {strategy}: {count} transcripts")
+            else:
+                n_comb = int(has_comp.sum())
+                n_sub_only = int(len(eval_idx) - n_comb)
+                logging.info(
+                    f"    [{sample_name}] Subset penalties applied to {len(eval_idx)} transcripts"
+                )
+                if n_comb:
+                    logging.info(
+                        f"      comb_completeness_subset: {n_comb} transcripts"
+                    )
+                if n_sub_only:
+                    logging.info(f"      subset_only: {n_sub_only} transcripts")
+        else:
+            logging.info(
+                f"    [{sample_name}] Subset penalties applied to 0 transcripts"
+            )
+        return
 
     subset_details = calculate_subset_penalties_holistic(
         modified_counts,
@@ -1175,7 +1668,6 @@ def _apply_subset_penalties(
         f"    [{sample_name}] Applying combined subset penalties with penalty combination..."
     )
 
-    # In light mode, track strategies for logging only (lightweight dict)
     strategy_counts = {} if prior_tracking is None else None
     subset_updates = None
     if prior_tracking is not None:
@@ -1186,19 +1678,15 @@ def _apply_subset_penalties(
                 "original_subset_penalty",
                 "subset_z_score",
                 "adjusted_subset_penalty",
+                "subset_penalty",
                 "penalty_combination_strategy",
             ]
         }
 
-    # Filter to expressed transcripts when tracking
-    if prior_tracking is not None:
-        active_subset_details = {
-            k: subset_details[k] for k in prior_tracking.index if k in subset_details
-        }
-    else:
-        active_subset_details = subset_details
+    tracked = set(prior_tracking.index) if prior_tracking is not None else set()
+    adjust_ids, adjust_factors = [], []
 
-    for transcript_int, details in active_subset_details.items():
+    for transcript_int, details in subset_details.items():
         initial_subset_penalty_value = details.get("penalty", 1.0)
         completeness_penalty = model_details.get(transcript_int, {}).get("penalty", 1.0)
         has_completeness = completeness_penalty < 1.0
@@ -1212,15 +1700,17 @@ def _apply_subset_penalties(
             final_penalty = initial_subset_penalty_value
             penalty_strategy = "subset_only"
 
-        # Adjust from current state (initial * completeness) to target (initial * final)
         adjustment_factor = (
             final_penalty / completeness_penalty
             if completeness_penalty > 0
             else final_penalty
         )
-        modified_counts[transcript_int] *= adjustment_factor
+        adjust_ids.append(transcript_int)
+        adjust_factors.append(adjustment_factor)
 
         if subset_updates is not None:
+            if transcript_int not in tracked:
+                continue
             subset_updates["is_subset"][transcript_int] = bool(details["is_subset"])
             subset_updates["original_subset_penalty"][
                 transcript_int
@@ -1228,6 +1718,7 @@ def _apply_subset_penalties(
             if "z_score" in details:
                 subset_updates["subset_z_score"][transcript_int] = details["z_score"]
             subset_updates["adjusted_subset_penalty"][transcript_int] = final_penalty
+            subset_updates["subset_penalty"][transcript_int] = adjustment_factor
             subset_updates["penalty_combination_strategy"][
                 transcript_int
             ] = penalty_strategy
@@ -1235,6 +1726,11 @@ def _apply_subset_penalties(
             strategy_counts[penalty_strategy] = (
                 strategy_counts.get(penalty_strategy, 0) + 1
             )
+
+    if adjust_ids:
+        modified_counts.loc[adjust_ids] = modified_counts.loc[
+            adjust_ids
+        ].to_numpy() * np.array(adjust_factors)
 
     if subset_updates is not None:
         logging.info(f"    [{sample_name}] Applying subset penalty updates...")
@@ -1254,8 +1750,8 @@ def _apply_subset_penalties(
             logging.info(f"      {strategy}: {count} transcripts")
 
 
-def _write_prior_tracking_report(sample_name, prior_tracking, args):
-    """Write verbose prior adjustment details and summary to disk."""
+def _write_prior_tracking_report(sample_name, prior_tracking, args, write_summary=True):
+    """Write verbose prior adjustment details and return/write summary stats."""
     logging.info(f"    [{sample_name}] Calculating final statistics...")
 
     prior_tracking["total_penalty"] = 1.0
@@ -1275,66 +1771,86 @@ def _write_prior_tracking_report(sample_name, prior_tracking, args):
     prior_tracking["had_junction_boost"] = prior_tracking["junction_boost"] > 0
     prior_tracking["had_penalty"] = prior_tracking["total_penalty"] < 1.0
 
-    # Build penalty types
     has_tsl = prior_tracking["tsl_penalty"] < 1.0
     has_comp = prior_tracking["completeness_penalty"] < 1.0
     has_subset = prior_tracking["subset_penalty"] < 1.0
 
-    penalty_types = []
-    for i in range(len(prior_tracking)):
-        parts = []
-        if has_tsl.iloc[i]:
-            parts.append("tsl")
-        if has_comp.iloc[i]:
-            parts.append("completeness")
-        if has_subset.iloc[i]:
-            parts.append("subset")
-        penalty_types.append("_".join(parts) if parts else "none")
-    prior_tracking["penalty_types"] = penalty_types
+    names = np.array(
+        [
+            "none",
+            "subset",
+            "completeness",
+            "completeness_subset",
+            "tsl",
+            "tsl_subset",
+            "tsl_completeness",
+            "tsl_completeness_subset",
+        ],
+        dtype=object,
+    )
+    code = (
+        has_tsl.to_numpy(dtype=int) * 4
+        + has_comp.to_numpy(dtype=int) * 2
+        + has_subset.to_numpy(dtype=int)
+    )
+    prior_tracking["penalty_types"] = names[code]
 
-    # Write detailed file
     prior_tracking_decoded = decode_transcript_ids(prior_tracking, _int_to_string_map)
     output_file = f"{args.prefix}_{sample_name}_prior_adjustments.tsv.gz"
     prior_tracking_decoded.to_csv(output_file, sep="\t", index=True, compression="gzip")
+    del prior_tracking_decoded
     logging.info(f"    [{sample_name}] Wrote prior adjustment details to {output_file}")
 
-    # Write summary
     summary_stats = {
         "sample": sample_name,
         "transcripts_total": len(prior_tracking),
-        "transcripts_with_reads": sum(prior_tracking["initial_count"] > 0),
-        "transcripts_boosted": sum(prior_tracking["had_junction_boost"]),
-        "transcripts_penalized": sum(prior_tracking["had_penalty"]),
-        "tsl_penalties": sum(prior_tracking["tsl_penalty"] < 1.0),
-        "completeness_penalties": sum(prior_tracking["completeness_penalty"] < 1.0),
-        "subset_penalties": sum(prior_tracking["subset_penalty"] < 1.0),
+        "transcripts_with_reads": int((prior_tracking["initial_count"] > 0).sum()),
+        "transcripts_boosted": int(prior_tracking["had_junction_boost"].sum()),
+        "transcripts_penalized": int(prior_tracking["had_penalty"].sum()),
+        "tsl_penalties": int((prior_tracking["tsl_penalty"] < 1.0).sum()),
+        "completeness_penalties": int(
+            (prior_tracking["completeness_penalty"] < 1.0).sum()
+        ),
+        "subset_penalties": int((prior_tracking["subset_penalty"] < 1.0).sum()),
         "total_initial_reads": prior_tracking["initial_count"].sum(),
         "total_final_reads": prior_tracking["final_count"].sum(),
         "median_boost": (
             prior_tracking.loc[
                 prior_tracking["junction_boost"] > 0, "junction_boost"
             ].median()
-            if any(prior_tracking["junction_boost"] > 0)
+            if (prior_tracking["junction_boost"] > 0).any()
             else 0
         ),
         "median_penalty": (
             prior_tracking.loc[
                 prior_tracking["total_penalty"] < 1.0, "total_penalty"
             ].median()
-            if any(prior_tracking["total_penalty"] < 1.0)
+            if (prior_tracking["total_penalty"] < 1.0).any()
             else 1.0
         ),
     }
 
-    # One row per sample, appended by the workers. main() removes any summary
-    # left by an earlier run with the same prefix before the workers start, so
-    # the file no longer accumulates rows across reruns.
-    summary_file = f"{args.prefix}_prior_adjustment_summary.tsv"
-    if not os.path.exists(summary_file):
-        with open(summary_file, "w") as f:
-            f.write("\t".join(summary_stats.keys()) + "\n")
-    with open(summary_file, "a") as f:
-        f.write("\t".join(str(v) for v in summary_stats.values()) + "\n")
+    if write_summary:
+        summary_file = f"{args.prefix}_prior_adjustment_summary.tsv"
+        if not os.path.exists(summary_file):
+            with open(summary_file, "w") as f:
+                f.write("\t".join(summary_stats.keys()) + "\n")
+        with open(summary_file, "a") as f:
+            f.write("\t".join(str(v) for v in summary_stats.values()) + "\n")
+
+    return summary_stats
+
+
+def _write_prior_summary_rows(prefix, prior_summaries):
+    """Write {prefix}_prior_adjustment_summary.tsv deterministically in sample order."""
+    rows = [r for r in prior_summaries if r is not None]
+    if not rows:
+        return
+    summary_file = f"{prefix}_prior_adjustment_summary.tsv"
+    with open(summary_file, "w") as f:
+        f.write("\t".join(rows[0].keys()) + "\n")
+        for r in rows:
+            f.write("\t".join(str(v) for v in r.values()) + "\n")
 
 
 def create_junction_informed_priors_encoded_with_penalties(
@@ -1345,41 +1861,92 @@ def create_junction_informed_priors_encoded_with_penalties(
     pipeline_context,
     special_feature_counts,
     args,
+    return_summary=False,
 ):
     """Apply junction evidence, TSL penalties, completeness, and subset penalties to initial counts."""
-    modified_counts = initial_counts.copy()
+    # A new float64 Series: astype copies by default in pandas 2, and under pandas 3's
+    # copy-on-write later writes cannot reach initial_counts. (pandas 3 deprecates
+    # astype's copy keyword.)
+    modified_counts = initial_counts.astype(np.float64)
 
-    # In light mode, skip prior tracking entirely for memory/speed savings
-    if getattr(args, "light", False):
+    if not _prior_tracking_enabled(args):
         prior_tracking = None
     else:
         prior_tracking = pd.DataFrame(index=initial_counts.index[initial_counts > 0])
         prior_tracking["initial_count"] = initial_counts
 
-    # Step 1: Junction evidence boosts
     _apply_junction_boosts(
         sample_name, modified_counts, prior_tracking, weighted_junction_evidence, args
     )
 
-    # Step 2: TSL penalties
     if args.use_tsl_penalty:
         _apply_tsl_penalties(
             sample_name, modified_counts, prior_tracking, pipeline_context, args
         )
 
-    # Step 3: Junction completeness penalties
+    use_profile = not getattr(args, "no_coverage_profile", False)
+    jcsr = None
+    j_counts = None
+    coverage_profile = None
+
+    if use_profile and (
+        (args.use_junction_completeness and junction_metrics)
+        or (args.use_subset_penalty and pipeline_context.get("subset_relationships"))
+    ):
+        jcsr = pipeline_context.get("junction_csr")
+        if (
+            jcsr is None
+            and pipeline_context.get("transcript_junction_order")
+            and pipeline_context.get("junction_int_to_string")
+        ):
+            jcsr = build_junction_csr(
+                pipeline_context["transcript_junction_order"],
+                pipeline_context.get("transcript_info"),
+                pipeline_context.get("junction_map"),
+                pipeline_context["junction_int_to_string"],
+                splice_competitor_map=pipeline_context.get("splice_competitor_map"),
+                subset_relationships=pipeline_context.get("subset_relationships"),
+                n_total=len(modified_counts),
+            )
+        if jcsr is not None:
+            j_counts = extract_junction_counts_array(junction_metrics, jcsr["n_junc"])
+            coverage_profile = fit_coverage_profile(j_counts, jcsr)
+            backend = "Rust" if rust_junction_priors_available() else "Python"
+            if coverage_profile["used_fallback"]:
+                logging.info(
+                    f"    [{sample_name}] Coverage profile: n_cal={coverage_profile['n_cal']} < 20; "
+                    f"using flat uniform profile fallback (backend={backend})"
+                )
+            else:
+                f_u = coverage_profile["f_u"]
+                h5 = coverage_profile["h5"]
+                h3 = coverage_profile["h3"]
+                logging.info(
+                    f"    [{sample_name}] Coverage profile fitted "
+                    f"(n_cal={coverage_profile['n_cal']}, backend={backend}): "
+                    f"f_u[5'->3']={f_u[0]:.2f}..{float(np.mean(f_u[3:7])):.2f}..{f_u[9]:.2f}, "
+                    f"h5[<150bp]={h5[0]:.2f}, h3[<150bp]={h3[0]:.2f}"
+                )
+
     model_details = {}
+    comp_pen_spliced = None
     if args.use_junction_completeness and junction_metrics:
-        model_details = _apply_completeness_penalties(
+        comp_res = _apply_completeness_penalties(
             sample_name,
             modified_counts,
             prior_tracking,
             junction_metrics,
             pipeline_context,
             args,
+            jcsr=jcsr,
+            j_counts=j_counts,
+            coverage_profile=coverage_profile,
         )
+        if coverage_profile is not None and jcsr is not None:
+            model_details, comp_pen_spliced = comp_res
+        else:
+            model_details = comp_res
 
-    # Step 4: Subset penalties
     if args.use_subset_penalty and pipeline_context.get("subset_relationships"):
         _apply_subset_penalties(
             sample_name,
@@ -1391,155 +1958,77 @@ def create_junction_informed_priors_encoded_with_penalties(
             special_feature_counts,
             pipeline_context,
             args,
+            jcsr=jcsr,
+            j_counts=j_counts,
+            coverage_profile=coverage_profile,
+            comp_pen_spliced=comp_pen_spliced,
         )
 
-    # Final tracking and optional report
+    summary_stats = None
     if prior_tracking is not None:
         prior_tracking["final_count"] = modified_counts
-        if args.verbose_output:
-            _write_prior_tracking_report(sample_name, prior_tracking, args)
+        summary_stats = _write_prior_tracking_report(
+            sample_name,
+            prior_tracking,
+            args,
+            write_summary=not return_summary,
+        )
 
-    return modified_counts
+    return (modified_counts, summary_stats) if return_summary else modified_counts
 
 
-def calculate_global_thresholds_and_cache_results_encoded(
-    pipeline_context,
-    all_bam_paths,
-    args,
-    temp_dir,
-    string_to_int,
-    int_to_string,
-    percentile_thresholds=[25, 75],
+def _compute_thresholds_from_arrays(
+    sample_expression_arrays, n_samples, percentile_thresholds=(25, 75)
 ):
-    """Modified to use encoded processing with proper worker initialization."""
-
-    logging.info(
-        f".  ->  Processing {len(all_bam_paths)} samples to calculate thresholds AND cache unique mapper results..."
-    )
-
-    logging.info("Junction evidence will be integrated into initial counts")
-
-    n_samples = len(all_bam_paths)
-    total_threads = args.threads
-
-    overhead_threads = n_samples
-    available_for_featurecounts = max(n_samples, total_threads - overhead_threads)
-    threads_per_worker = max(1, available_for_featurecounts // n_samples)
-
-    with multiprocessing.Manager() as manager:
-        managed_cache = manager.dict()
-
-        # Get cache_manager if it exists
-        cache_manager = pipeline_context.get("cache_manager")
-        annotation_metadata = pipeline_context["annotation_metadata"]
-
-        pool_args = [
-            (
-                bam_path,
-                args,
-                temp_dir,
-                threads_per_worker,
-                managed_cache,
-                cache_manager,
-                annotation_metadata,
-            )
-            for bam_path in all_bam_paths
-        ]
-
-        # Process with initialized workers
-        # Workers append one row per sample to the prior summary while applying
-        # priors; start it fresh so a rerun with the same prefix does not keep the
-        # previous run's rows.
-        _stale_summary = f"{args.prefix}_prior_adjustment_summary.tsv"
-        if os.path.exists(_stale_summary):
-            os.remove(_stale_summary)
-        with multiprocessing.Pool(
-            processes=min(args.threads, len(all_bam_paths)),
-            initializer=init_worker,
-            initargs=(
-                int_to_string,
-                string_to_int,
-                pipeline_context["junction_int_to_string"],
-                pipeline_context["junction_string_to_int"],
-                pipeline_context["junction_map"],
-                pipeline_context["transcript_junction_order"],
-                pipeline_context["transcript_info"],
-                pipeline_context["subset_relationships"],
-                pipeline_context["splice_competitor_map"],
-                pipeline_context["transcript_expected_junctions"],
-                pipeline_context["gene_map"],
-                pipeline_context["te_map"],
-                pipeline_context["exon_index"],
-                pipeline_context["junction_unstranded"],
-            ),
-        ) as pool:
-            pool_results = pool.map(process_sample_for_caching_encoded, pool_args)
-
-        sample_expression_arrays = []
-        cache_path_map = {}
-        for expr_array, sample_name, cache_path in pool_results:
-            sample_expression_arrays.append(expr_array)
-            if cache_path:
-                cache_path_map[sample_name] = cache_path
-
-        pipeline_context["cache_path_manifest"] = cache_path_map
-        pipeline_context["cached_results"].update(dict(managed_cache))
-
-    # Calculate global thresholds
-    all_expression_values = []
-    for expr_array in sample_expression_arrays:
-        all_expression_values.extend(expr_array)
-
-    if not all_expression_values:
-        logging.error("Could not collect expression values for global thresholds!")
+    """Compute global low/high percentile thresholds from non-zero prior arrays."""
+    non_empty = [a for a in sample_expression_arrays if a is not None and len(a) > 0]
+    if not non_empty:
         return None
-
-    all_expression_array = np.array(all_expression_values)
-    low_threshold = np.percentile(all_expression_array, percentile_thresholds[0])
-    high_threshold = np.percentile(all_expression_array, percentile_thresholds[1])
-
-    pipeline_context["global_thresholds"] = {
+    all_expression_array = (
+        np.concatenate(non_empty) if len(non_empty) > 1 else non_empty[0]
+    )
+    low_threshold = float(np.percentile(all_expression_array, percentile_thresholds[0]))
+    high_threshold = float(
+        np.percentile(all_expression_array, percentile_thresholds[1])
+    )
+    return {
         "low_threshold": low_threshold,
         "high_threshold": high_threshold,
-        "total_values": len(all_expression_values),
-        "percentile_thresholds": percentile_thresholds,
-        "samples_processed": len(all_bam_paths),
+        "total_values": int(len(all_expression_array)),
+        "percentile_thresholds": list(percentile_thresholds),
+        "samples_processed": int(n_samples),
         "optimization": "cached_results_with_integer_ids",
         "junction_aware": True,
     }
 
-    logging.info(f". -> THRESHOLDS CALCULATED + RESULTS CACHED ===")
-    logging.info(
-        f"  Low threshold: {low_threshold:.2f}, High threshold: {high_threshold:.2f}"
-    )
 
-    return
-
-
-def run_joint_em_for_sample_with_cache_encoded(args_tuple):
-    """Modified to work with integer IDs throughout."""
-    sample_cache_data, global_data, bam_path, args, temp_dir, threads_per_worker = (
-        args_tuple
-    )
-    sample_name = get_sample_name_from_bam(bam_path)
-
-    # Use global mappings
+def _run_em_and_confidence_for_sample(
+    sample_name,
+    bam_path,
+    sample_cache_data,
+    global_thresholds,
+    args,
+    threads_per_worker,
+):
+    """
+    Run 0-ULP Joint EM, in-worker streaming entropy + distinguishability + junction
+    confidence, per-sample TSV report writing, and per-sample group confidence.
+    Returns only compact sparse count arrays and summary frames.
+    """
     global _string_to_int_map, _int_to_string_map, _transcript_info
+    global _gene_map, _te_map, _junction_int_to_string_map
+    global _locus_group_arrays, _group_csr, _gene_to_transcripts_map
 
     logging.info(
         f"[{sample_name}] Starting Joint EM process (1/4) Loading multi-mapper data..."
     )
 
-    # --- 1. MULTIMAPPER PROCESSING ---
-    # EqC builder produces multimapper data in the same pass as unique mappers,
-    # so cache always has has_multimapper_data=True for new caches.
     if sample_cache_data and sample_cache_data.get("has_multimapper_data", False):
         logging.info(f"[{sample_name}]  (1/4) Using cached multi-mapper results")
         initial_multimapper_counts = sample_cache_data.get(
             "initial_multimapper_counts", pd.Series(dtype=np.float64)
         )
         multimapper_classes = sample_cache_data.get("multimapper_classes", {})
-        multimapper_classes = defaultdict(int, multimapper_classes)
     else:
         logging.error(
             f"[{sample_name}] No multimapper data in cache. "
@@ -1550,30 +2039,21 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
             f"Cache for {sample_name} lacks multimapper data. Rebuild with --rebuild_cache."
         )
 
-    # --- 2. UNIQUE MAPPER PROCESSING (use cache) ---
-    junction_evidence = {}
-    if sample_cache_data:
-        logging.info(f"[{sample_name}]  (2/4) Using unique mapper results ✨")
-
-        if "modified_unique_counts" in sample_cache_data:
-            initial_unique_counts = sample_cache_data["modified_unique_counts"]
-            junction_evidence = sample_cache_data.get("junction_evidence", {})
-        else:
-            initial_unique_counts = sample_cache_data["initial_unique_counts"]
-
-        unique_mapper_groups = sample_cache_data["unique_mapper_groups"]
-
-        if junction_evidence:
-            logging.info(
-                f"[{sample_name}]    -> Using junction-informed initial counts {len(junction_evidence)} transcripts with unique junction evidence"
-            )
+    logging.info(f"[{sample_name}]  (2/4) Using unique mapper results ✨")
+    if "modified_unique_counts" in sample_cache_data:
+        initial_unique_counts = sample_cache_data["modified_unique_counts"]
+        junction_evidence = sample_cache_data.get("junction_evidence", {})
     else:
-        logging.error(f"[{sample_name}] Cache miss - this should not happen!")
-        raise RuntimeError(f"No cached data found for {sample_name}")
+        initial_unique_counts = sample_cache_data["initial_unique_counts"]
+        junction_evidence = {}
 
-    # --- 3. DUMP EM CLASSES (if requested) ---
+    unique_mapper_groups = sample_cache_data["unique_mapper_groups"]
+    if junction_evidence:
+        logging.info(
+            f"[{sample_name}]    -> Using junction-informed initial counts {len(junction_evidence)} transcripts with unique junction evidence"
+        )
+
     if args.dump_em_classes:
-        # Decode for debugging output
         class_data = {
             "sample_name": sample_name,
             "initial_unique_counts": decode_transcript_ids(
@@ -1599,48 +2079,47 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                 for i in junction_evidence.keys()
                 if 0 <= i < len(_int_to_string_map)
             ],
-            "global_expression_thresholds": global_data["global_thresholds"],
+            "global_expression_thresholds": global_thresholds,
             "used_cached_results": True,
             "junction_aware": True,
         }
-
         dump_path = f"{args.prefix}_{sample_name}_em_classes.pkl"
         with open(dump_path, "wb") as f:
             pickle.dump(class_data, f)
-
         logging.info(f"[{sample_name}] Saved EM classes to {dump_path}")
 
-    # --- 4. EM ALGORITHM ---
+    # Drop raw initial_unique_counts reference before EM
+    sample_cache_data.pop("initial_unique_counts", None)
+
     logging.info(
         f"[{sample_name}]  (3/4) Initializing active features and starting EM iterations..."
     )
-    all_feature_ids = np.arange(len(_string_to_int_map))  # Use integer IDs directly
-    # Just track active features, no complex filtering
-
-    # intialize reports incase not doing report calculations
-    transcript_assignments = {}
-    shared_fractions = {}
-    distinguishability_metrics = {}
-    junction_confidence_metrics = {}
+    n_total = len(_string_to_int_map)
 
     logging.info(f"[{sample_name}]  (3/4) Preparing length normalization vector...")
 
-    # The bam_path_map would need to be passed into the worker, perhaps in the global_data dict
+    # Fast boolean mask for active features (replaces Python set + 4.95M np.isin)
+    active_mask = np.zeros(n_total, dtype=bool)
+    u_arr_full = initial_unique_counts.to_numpy(dtype=np.float64, copy=False)
+    if len(u_arr_full) == n_total:
+        active_mask |= u_arr_full > 0
+    else:
+        pos_u = initial_unique_counts.index[initial_unique_counts > 0].to_numpy()
+        active_mask[pos_u[(pos_u >= 0) & (pos_u < n_total)]] = True
 
-    active_features = set()
-
-    # Anything with non-zero initial counts
-    active_features.update(initial_unique_counts[initial_unique_counts > 0].index)
-
-    # Anything in any equivalence class
+    active_mv = memoryview(active_mask.view(np.uint8))
     for group in unique_mapper_groups.keys():
-        active_features.update(group)
+        for f in group:
+            if 0 <= f < n_total:
+                active_mv[f] = 1
     for feature_set in multimapper_classes.keys():
-        active_features.update(feature_set)
+        for f in feature_set:
+            if 0 <= f < n_total:
+                active_mv[f] = 1
 
-    active_features = np.array(sorted(active_features))
+    active_features = np.flatnonzero(active_mask)
+    del active_mv, active_mask
     n_active = len(active_features)
-    n_total = len(all_feature_ids)
 
     logging.info(
         f"[{sample_name}] Processing {n_active:,} active features "
@@ -1648,10 +2127,13 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
     )
 
     if args.output_tpm:
-        frag_hist = (
-            sample_cache_data.get("fragment_length_hist") if sample_cache_data else None
-        )
-        if not frag_hist and not args.frag_stats_dir and not args.mean_fragment_length:
+        frag_hist = sample_cache_data.get("fragment_length_hist")
+        if (
+            not getattr(args, "long_read", False)
+            and not frag_hist
+            and not args.frag_stats_dir
+            and not args.mean_fragment_length
+        ):
             if not getattr(args, "paired_end", True):
                 logging.warning(
                     f"[{sample_name}] Single-end library: fragment lengths are not "
@@ -1669,102 +2151,55 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
             sample_name,
             bam_path,
             args,
-            _transcript_info,  # Use the global transcript_info map
-            list(active_features),
+            _transcript_info,
+            active_features,
             frag_hist=frag_hist,
         )
     else:
         length_vector = None
 
-    # Initialize counts for active features only
-    active_unique_counts = pd.Series(0.0, index=active_features, dtype=np.float64)
-    if len(initial_unique_counts) > 0:
-        overlap = active_features[np.isin(active_features, initial_unique_counts.index)]
-        active_unique_counts[overlap] = initial_unique_counts[overlap].values
+    sample_cache_data.pop("fragment_length_hist", None)
 
-    active_initial_multi = pd.Series(0.0, index=active_features, dtype=np.float64)
-    if len(initial_multimapper_counts) > 0:
-        overlap = active_features[
-            np.isin(active_features, initial_multimapper_counts.index)
-        ]
-        active_initial_multi[overlap] = initial_multimapper_counts[overlap].values
+    if len(u_arr_full) == n_total:
+        active_unique_counts = pd.Series(
+            u_arr_full[active_features].copy(), index=active_features, dtype=np.float64
+        )
+    else:
+        active_unique_counts = initial_unique_counts.reindex(
+            active_features, fill_value=0.0
+        ).astype(np.float64)
 
-    # Keep full unique_mapper_groups for confidence calculations later
-    # unique_mapper_groups_full = unique_mapper_groups.copy() probably delete
+    m_arr_full = initial_multimapper_counts.to_numpy(dtype=np.float64, copy=False)
+    if len(m_arr_full) == n_total:
+        active_initial_multi = pd.Series(
+            m_arr_full[active_features].copy(), index=active_features, dtype=np.float64
+        )
+    elif len(m_arr_full) > 0:
+        active_initial_multi = initial_multimapper_counts.reindex(
+            active_features, fill_value=0.0
+        ).astype(np.float64)
+    else:
+        active_initial_multi = pd.Series(0.0, index=active_features, dtype=np.float64)
 
-    # Clean up full-size arrays we don't need during EM
-    del initial_unique_counts
-    del initial_multimapper_counts
-    gc.collect()
+    sample_cache_data.pop("modified_unique_counts", None)
+    sample_cache_data.pop("initial_multimapper_counts", None)
+    del initial_unique_counts, initial_multimapper_counts, u_arr_full, m_arr_full
 
     logging.info(
         f"[{sample_name}] Initializing priors & starting joint momentum-accelerated EM iterations..."
     )
 
-    # Initialize active counts
     active_total_counts = active_unique_counts.add(active_initial_multi, fill_value=0)
-    active_final_unique = active_unique_counts.copy()
-    active_final_multi = active_initial_multi.copy()
+    active_final_unique = active_unique_counts
+    active_final_multi = active_initial_multi
 
-    # Create full-sized pre-EM counts for discord calculation later (skip in light mode)
-    if getattr(args, "light", False):
-        pre_em_total_counts = None
-    else:
-        pre_em_total_counts = pd.Series(0.0, index=all_feature_ids)
-        pre_em_total_counts[active_features] = active_total_counts.copy()
+    # Sparse pre-EM counts (only active features can ever be expressed post-EM)
+    pre_em_total_counts = active_total_counts.copy() if args.output_confidence else None
 
     theta_history = [active_total_counts.copy()]
     momentum_start = getattr(args, "momentum_start", 5)
     momentum_failures = 0
     momentum_successes = 0
-    transcript_assignments = None
-
-    def _finalize_em_results():
-        """Expand active arrays to full size, compute confidence & distinguishability."""
-        nonlocal active_total_counts, active_final_unique, active_final_multi
-
-        current_total = pd.Series(0.0, index=all_feature_ids)
-        current_total[active_features] = active_total_counts
-        final_unique = pd.Series(0.0, index=all_feature_ids)
-        final_unique[active_features] = active_final_unique
-        final_multi = pd.Series(0.0, index=all_feature_ids)
-        final_multi[active_features] = active_final_multi
-
-        del active_total_counts, active_final_unique, active_final_multi
-        gc.collect()
-
-        t_assignments = {}
-        d_metrics = {}
-
-        if args.output_confidence:
-            logging.info(
-                f"[{sample_name}] Tracking assignment entropy for confidence scores..."
-            )
-            t_assignments = track_assignment_entropy_parallel(
-                unique_mapper_groups,
-                multimapper_classes,
-                current_total,
-                min_expression=args.confidence_min_expression,
-                threads_per_sample=threads_per_worker,
-                sample_name=sample_name,
-            )
-
-            logging.info(f"[{sample_name}] Calculating distinguishability metrics...")
-            expressed = set(
-                current_total[current_total >= args.confidence_min_expression].index
-            )
-            d_metrics = calculate_differential_confidence_parallel(
-                unique_mapper_groups,
-                multimapper_classes,
-                current_total,
-                expressed,
-                gene_map=global_data.get("gene_map"),
-                te_map=global_data.get("te_map"),
-                threads_per_sample=threads_per_worker,
-                sample_name=sample_name,
-            )
-
-        return current_total, final_unique, final_multi, t_assignments, d_metrics
 
     # Compute unique-evidence floors if enabled
     em_floors = None
@@ -1778,38 +2213,25 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
             junction_alpha = floor_alpha_base
         floor_min_territory = getattr(args, "unique_floor_min_territory", 50)
 
-        # Junction catchment: region around a splice site where a read can witness it
-        # PE: either mate can span the junction → 2 × (read_length - min_overhang)
-        # SE: only one end → 1 × (read_length - min_overhang)
         min_overhang = 8
         read_length = getattr(args, "read_length", None)
         if read_length is None:
-            # Auto-detect from cache (populated by EqC builder's Rust BAM scan)
-            read_length = (
-                sample_cache_data.get("median_read_length", None)
-                if sample_cache_data
-                else None
-            )
+            read_length = sample_cache_data.get("median_read_length", None)
             if read_length is None:
-                read_length = 150  # fallback default
+                read_length = 150
             logging.info(
                 f"  [{sample_name}] Read length for junction catchment: {read_length}bp"
             )
         is_paired = getattr(args, "paired_end", True)
         junction_catchment_per = (2 if is_paired else 1) * (read_length - min_overhang)
 
-        # Sum reads in single-transcript EqCs (unique reads per transcript)
         unique_read_counts = defaultdict(int)
         for feature_tuple, read_count in unique_mapper_groups.items():
             if len(feature_tuple) == 1:
                 unique_read_counts[feature_tuple[0]] += read_count
 
-        # Get junction metrics for this sample (unique_junction_reads per transcript)
-        sample_junction_metrics = (
-            sample_cache_data.get("junction_metrics", {}) if sample_cache_data else {}
-        )
+        sample_junction_metrics = sample_cache_data.get("junction_metrics", {})
 
-        # Compute floors: territory-based, junction-based, take max
         floor_dict = {}
         n_territory_floors = 0
         n_junction_floors = 0
@@ -1822,7 +2244,6 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
             if L_eff <= 0 or k <= 0:
                 continue
 
-            # --- Territory floor ---
             territory_floor = 0.0
             L_u = info.get("unique_territory_bp", 0)
             if L_u >= floor_min_territory:
@@ -1832,7 +2253,6 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                 territory_floor = alpha_t * implied_t
                 n_territory_floors += 1
 
-            # --- Junction floor ---
             junction_floor = 0.0
             jm = sample_junction_metrics.get(tid_int, None)
             if jm:
@@ -1842,12 +2262,10 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                     catchment_j = n_uniq_j * junction_catchment_per
                     rate_j = k_j / catchment_j
                     implied_j = rate_j * L_eff
-                    # More conservative alpha for junctions: larger extrapolation factor
                     alpha_j = junction_alpha * min(1.0, (catchment_j / 500) ** 0.5)
                     junction_floor = alpha_j * implied_j
                     n_junction_floors += 1
 
-            # Take max: strongest unique signal wins
             final_floor = max(territory_floor, junction_floor)
             if final_floor > 0:
                 if territory_floor == 0 and junction_floor > 0:
@@ -1856,9 +2274,9 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
 
         if floor_dict:
             em_floors = pd.Series(0.0, index=active_total_counts.index)
-            for tid_int, floor_val in floor_dict.items():
-                if tid_int in em_floors.index:
-                    em_floors[tid_int] = floor_val
+            overlap_f = em_floors.index.intersection(list(floor_dict.keys()))
+            if len(overlap_f) > 0:
+                em_floors.loc[overlap_f] = [floor_dict[t] for t in overlap_f]
             alpha_str = (
                 f"territory_alpha={territory_alpha}, junction_alpha={junction_alpha}"
                 if territory_alpha != junction_alpha
@@ -1878,27 +2296,42 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                 f"  [{sample_name}] No unique-evidence floors computed (no qualifying transcripts)"
             )
 
-    # Create pipeline context for EM iterations
+    # Pre-encode EqCs onto 0..n_active-1 positions for 0-ULP fast EM steps
+    feat_to_pos = np.full(n_total, -1, dtype=np.int64)
+    feat_to_pos[active_features] = np.arange(n_active, dtype=np.int64)
+    enc_unique_groups = encode_eqc_groups_for_em(unique_mapper_groups, feat_to_pos)
+    enc_multi_groups = encode_eqc_groups_for_em(multimapper_classes, feat_to_pos)
+    del feat_to_pos
+
+    if not args.output_confidence and em_floors is None:
+        sample_cache_data.pop("unique_mapper_groups", None)
+        sample_cache_data.pop("multimapper_classes", None)
+        del unique_mapper_groups, multimapper_classes
+
+    total_reads_in_unique_groups = (
+        sum(enc_item[2] for enc_item in enc_unique_groups[1])
+        if enc_unique_groups[1]
+        else 0
+    )
+
     em_pipeline_context = {
-        "global_thresholds": global_data["global_thresholds"],
-        "gene_map": global_data.get("gene_map"),
+        "global_thresholds": global_thresholds,
+        "gene_map": _gene_map,
         "cached_results": {},
     }
+
     for i in range(args.em_iterations):
         previous_total = active_total_counts.copy()
         if i % 5 == 0:
-            total_reads_in_groups = sum(
-                count for group, count in unique_mapper_groups.items()
-            )
             logging.info(
-                f"[{sample_name}] Total reads in equivalence classes: {total_reads_in_groups}"
+                f"[{sample_name}] Total reads in equivalence classes: {total_reads_in_unique_groups}"
             )
         if i < momentum_start:
             active_total_counts, active_final_unique, active_final_multi = (
                 standard_em_step(
                     active_total_counts,
-                    unique_mapper_groups,
-                    multimapper_classes,
+                    enc_unique_groups,
+                    enc_multi_groups,
                     active_final_multi,
                 )
             )
@@ -1910,8 +2343,8 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                     grouped_momentum_acceleration(
                         em_pipeline_context,
                         theta_history,
-                        unique_mapper_groups,
-                        multimapper_classes,
+                        enc_unique_groups,
+                        enc_multi_groups,
                         active_final_multi,
                         momentum_scaling_values=args.momentum_scaling,
                     )
@@ -1928,21 +2361,18 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                 active_total_counts, active_final_unique, active_final_multi = (
                     standard_em_step(
                         active_total_counts,
-                        unique_mapper_groups,
-                        multimapper_classes,
+                        enc_unique_groups,
+                        enc_multi_groups,
                         active_final_multi,
                     )
                 )
                 active_total_counts.name = sample_name
                 momentum_failures += 1
 
-        # Apply unique-evidence floor: EM cannot drive below what unique reads imply
         if em_floors is not None:
             active_total_counts = active_total_counts.clip(lower=em_floors)
 
-        theta_history.append(
-            active_total_counts.copy()
-        )  # FIXED: Use active_total_counts
+        theta_history.append(active_total_counts.copy())
         if len(theta_history) > 5:
             theta_history.pop(0)
 
@@ -1958,10 +2388,11 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
             )
             break
 
-    # Log floor inflation (no renormalization — let downstream normalization absorb it)
+    del enc_unique_groups, enc_multi_groups, theta_history
+
     if em_floors is not None:
-        actual_reads = sum(count for _, count in unique_mapper_groups.items()) + sum(
-            count for _, count in multimapper_classes.items()
+        actual_reads = sum(unique_mapper_groups.values()) + sum(
+            multimapper_classes.values()
         )
         actual_excess = active_total_counts.values.sum() - actual_reads
         if actual_excess > 0:
@@ -1970,229 +2401,523 @@ def run_joint_em_for_sample_with_cache_encoded(args_tuple):
                 f"({actual_excess/actual_reads*100:.2f}% of total)"
             )
 
-    # Finalize: expand active arrays to full size
-    (
-        current_total_counts,
-        final_unique_counts,
-        final_multimapper_counts,
-        transcript_assignments,
-        distinguishability_metrics,
-    ) = _finalize_em_results()
-
-    if args.output_confidence:
-        # Calculate confidence metrics
-        # Call external function with string IDs
-        confidence_metrics = calculate_confidence_metrics(
-            transcript_assignments,  # Already integers
-            current_total_counts,
-        )
+    active_total_vals = active_total_counts.to_numpy(dtype=np.float64).copy()
+    if args.verbose_output:
+        active_unique_vals = active_final_unique.to_numpy(dtype=np.float64).copy()
+        active_multi_vals = active_final_multi.to_numpy(dtype=np.float64).copy()
     else:
-        confidence_metrics = {}
+        active_unique_vals = None
+        active_multi_vals = None
 
-    final_unique_counts.name = sample_name
-    final_multimapper_counts.name = sample_name
-    current_total_counts.name = sample_name
+    del active_total_counts, active_final_unique, active_final_multi
 
-    junction_confidence_metrics = {}
+    transcript_conf_summary_df = None
+    sample_group_conf_df = None
+    competition_dist = None
 
     if args.output_confidence:
-        junction_evidence = sample_cache_data.get("junction_evidence", {})
-        junction_metrics = sample_cache_data.get("junction_metrics", {})
+        current_total_arr = np.zeros(n_total, dtype=np.float64)
+        current_total_arr[active_features] = active_total_vals
+        current_total_counts = pd.Series(
+            current_total_arr, index=np.arange(n_total), name=sample_name
+        )
 
+        logging.info(
+            f"[{sample_name}] Tracking assignment entropy for confidence scores..."
+        )
+        confidence_metrics = calculate_entropy_confidence_streaming(
+            unique_mapper_groups,
+            multimapper_classes,
+            current_total_counts,
+            min_expression=args.confidence_min_expression,
+            sample_name=sample_name,
+        )
+
+        logging.info(f"[{sample_name}] Calculating distinguishability metrics...")
+        expressed = np.flatnonzero(
+            current_total_arr >= args.confidence_min_expression
+        ).tolist()
+        distinguishability_metrics = calculate_differential_confidence_parallel(
+            unique_mapper_groups,
+            multimapper_classes,
+            current_total_counts,
+            expressed,
+            gene_map=_gene_map,
+            te_map=_te_map,
+            threads_per_sample=threads_per_worker,
+            sample_name=sample_name,
+            precomputed_group_arrays=_locus_group_arrays,
+        )
+
+        sample_cache_data.pop("unique_mapper_groups", None)
+        sample_cache_data.pop("multimapper_classes", None)
+        del unique_mapper_groups, multimapper_classes
+
+        junction_metrics = sample_cache_data.get("junction_metrics", {})
+        junction_confidence_metrics = {}
         if junction_metrics:
             junction_confidence_metrics = (
                 calculate_junction_confidence_metrics_vectorized(
-                    junction_evidence,  # Already integers
-                    junction_metrics,  # Already integers
-                    current_total_counts,  # Already integers
+                    junction_evidence,
+                    junction_metrics,
+                    current_total_counts,
                 )
             )
             logging.info(
                 f"[{sample_name}] Calculated junction confidence for {len(junction_confidence_metrics)} transcripts"
             )
 
-    # Clean up
-    del unique_mapper_groups
-    del multimapper_classes
-    del theta_history[:-1]
+        gene_to_tx_map = _gene_to_transcripts_map
+        if (
+            args.verbose_output
+            and junction_confidence_metrics
+            and gene_to_tx_map is None
+            and _gene_map is not None
+        ):
+            gene_to_tx_map = (
+                _gene_map.groupby("AggregateID")["LocusID"].apply(list).to_dict()
+            )
+
+        transcript_conf_summary_df, _ = process_and_save_sample_outputs(
+            (
+                sample_name,
+                current_total_counts,
+                confidence_metrics,
+                distinguishability_metrics,
+                junction_confidence_metrics,
+                junction_metrics,
+                pre_em_total_counts,
+                gene_to_tx_map,
+                args.prefix,
+                args.verbose_output,
+                _int_to_string_map,
+                _junction_int_to_string_map,
+            )
+        )
+
+        if args.calculate_group_confidence and _group_csr is not None:
+            sample_group_conf_df = compute_sample_group_confidence_df(
+                sample=sample_name,
+                counts_arr=current_total_arr,
+                confidence_data=confidence_metrics,
+                distinguishability_data=distinguishability_metrics,
+                junction_data=junction_confidence_metrics,
+                group_csr=_group_csr,
+                log_weight=getattr(args, "group_confidence_log_weight", False),
+                dominance_threshold=getattr(
+                    args, "group_confidence_dominance_threshold", 0.5
+                ),
+                min_expression_threshold=getattr(
+                    args, "confidence_min_expression", 1.0
+                ),
+                int_to_string=_int_to_string_map,
+            )
+
+        if getattr(args, "analyze_competition", False):
+            competition_dist = {
+                t: {
+                    "my_gene": m.get("my_gene", "UNKNOWN"),
+                    "competition_type": m["competition_type"],
+                    "distinguishability_score": m["distinguishability_score"],
+                    "hardest_competitor": m.get("hardest_competitor"),
+                    "hardest_competitor_gene": m.get("hardest_competitor_gene"),
+                }
+                for t, m in distinguishability_metrics.items()
+                if "competition_type" in m
+            }
+
+        del (
+            confidence_metrics,
+            distinguishability_metrics,
+            junction_confidence_metrics,
+            current_total_counts,
+            current_total_arr,
+            pre_em_total_counts,
+        )
+
+    sample_cache_data.clear()
     gc.collect()
 
-    # Return all results (still with integer IDs)
-    return (
-        final_unique_counts,
-        final_multimapper_counts,
-        current_total_counts,
-        confidence_metrics,
-        distinguishability_metrics,
-        junction_confidence_metrics,
-        pre_em_total_counts,
-        length_vector,
+    return {
+        "sample_name": sample_name,
+        "active_features": active_features,
+        "active_total": active_total_vals,
+        "active_unique": active_unique_vals,
+        "active_multi": active_multi_vals,
+        "length_vector": length_vector,
+        "transcript_conf_summary_df": transcript_conf_summary_df,
+        "sample_group_conf_df": sample_group_conf_df,
+        "competition_dist": competition_dist,
+    }
+
+
+def _stage2_worker(args_tuple):
+    """Stage 2 worker: load staged sample data, unlink temp file, run EM + confidence."""
+    (
+        staging_info,
+        global_thresholds,
+        bam_path,
+        args,
+        cache_manager,
+        threads_per_worker,
+    ) = args_tuple
+    sample_name = get_sample_name_from_bam(bam_path)
+    sample_data = _load_staged_sample_data(staging_info, cache_manager, bam_path)
+    return _run_em_and_confidence_for_sample(
+        sample_name,
+        bam_path,
+        sample_data,
+        global_thresholds,
+        args,
+        threads_per_worker,
     )
+
+
+def _single_pass_worker(args_tuple):
+    """
+    Single-pass worker for 1-BAM or --use_bins runs:
+    BAM scan/cache -> Priors -> EM -> Confidence -> Sample outputs -> Group confidence
+    in one pass with zero staging files and zero Manager IPC.
+    """
+    (
+        bam_path,
+        args,
+        cache_manager,
+        annotation_metadata,
+        preset_thresholds,
+        threads_per_worker,
+    ) = args_tuple
+    sample_name = get_sample_name_from_bam(bam_path)
+    pipeline_context = _build_pipeline_context(annotation_metadata)
+
+    sample_data, cache_path, prior_summary_stats = _load_or_build_sample_eqc_and_priors(
+        sample_name,
+        bam_path,
+        pipeline_context,
+        cache_manager,
+        annotation_metadata,
+        args,
+    )
+
+    mod_arr = sample_data["modified_unique_counts"].to_numpy(
+        dtype=np.float64, copy=False
+    )
+    expr_array = mod_arr[mod_arr > 0]
+    local_thresholds = _compute_thresholds_from_arrays([expr_array], 1)
+    effective_thresholds = (
+        preset_thresholds if preset_thresholds is not None else local_thresholds
+    )
+    if effective_thresholds is None:
+        raise RuntimeError(
+            f"Could not calculate expression thresholds for {sample_name}!"
+        )
+
+    per_junction_counts = _extract_per_junction_counts(sample_data["junction_metrics"])
+    scan_qc_stats = sample_data.get("scan_qc_stats", {})
+
+    em_res = _run_em_and_confidence_for_sample(
+        sample_name,
+        bam_path,
+        sample_data,
+        effective_thresholds,
+        args,
+        threads_per_worker,
+    )
+    em_res["cache_path"] = cache_path
+    em_res["per_junction_counts"] = per_junction_counts
+    em_res["prior_summary_stats"] = prior_summary_stats
+    em_res["effective_thresholds"] = effective_thresholds
+    em_res["scan_qc_stats"] = scan_qc_stats
+    return em_res
+
+
+def _mp_context():
+    """fork on Linux, so workers share the static annotation arrays and the Rust
+    exon index copy-on-write. Python 3.14 made forkserver the Linux default;
+    that still works (the data then goes to each worker as initargs) but loses
+    the sharing and was ~1.6x slower in testing. Elsewhere, the platform default."""
+    if sys.platform.startswith("linux"):
+        return multiprocessing.get_context("fork")
+    return multiprocessing.get_context()
+
+
+def _staging_parent(args):
+    """Directory for the run's temporary directory: --tempdir, else the output
+    directory (next to --prefix). Not the system temp dir: a multi-sample run
+    stages every sample there at once between its two stages, which can be
+    gigabytes, and /tmp is often small, RAM-backed, or not cleaned up after a
+    killed job."""
+    if getattr(args, "tempdir", None):
+        return args.tempdir
+    return os.path.dirname(os.path.abspath(args.prefix)) or "."
+
+
+# Bytes staged per annotated feature per sample between the stages (the count
+# vectors, each with its integer index), plus an allowance for the EqCs and
+# junction data, which grow with depth. Calibrated on measured stage-1 peaks:
+# 333 MB per sample for a 4.95M-feature gene+TE annotation without a cache (10%
+# subsample of the simulation; estimate 387 MB), 32 MB per sample for 200k gene
+# features (estimate 160 MB), and 6 MB per sample with --use_cache (estimate 23 MB).
+_STAGE_BYTES_PER_FEATURE = {"full": 48, "delta": 16}
+_STAGE_FIXED_BYTES = {"full": 150 * 2**20, "delta": 20 * 2**20}
+
+
+def _check_staging_space(args, staging_parent, n_features):
+    """Log the expected stage-1 staging size of a multi-sample run and warn when
+    it exceeds the free space where it will be written. Single-pass runs (one
+    BAM, or --use_bins) stage nothing."""
+    n_samples = len(args.bams)
+    if n_samples == 1 or getattr(args, "use_bins", None):
+        return
+    kind = "delta" if (args.use_cache or args.rebuild_cache) else "full"
+    need = n_samples * (
+        n_features * _STAGE_BYTES_PER_FEATURE[kind] + _STAGE_FIXED_BYTES[kind]
+    )
+    os.makedirs(staging_parent, exist_ok=True)
+    free = shutil.disk_usage(staging_parent).free
+    gb = lambda b: f"{b / 2**30:.1f} GB"  # noqa: E731
+    logging.info(
+        f"Stage-1 data for {n_samples} samples is staged in {staging_parent} "
+        f"(estimated up to {gb(need)}; {gb(free)} free)"
+    )
+    if need > free:
+        logging.warning(
+            f"The run may need about {gb(need)} of temporary space in "
+            f"{staging_parent}, which has {gb(free)} free. Point --tempdir at a "
+            f"larger disk"
+            + ("" if kind == "delta" else ", or use --use_cache (it stages far less)")
+            + "."
+        )
 
 
 def run_joint_em_pipeline_encoded(
-    pipeline_context, args, temp_dir, string_to_int, int_to_string
+    pipeline_context,
+    args,
+    temp_dir,
+    string_to_int,
+    int_to_string,
+    mp_ctx=None,
+    pool_initargs=None,
 ):
-    """Modified pipeline with integer ID encoding."""
+    """Run unified Stage 1/2 quantification + confidence pipeline without Manager IPC."""
+    if mp_ctx is None:
+        mp_ctx = _mp_context()
 
-    # STEP 1: Calculate thresholds AND cache unique mapper results
-    calculate_global_thresholds_and_cache_results_encoded(
-        pipeline_context,
-        args.bams,
-        args,
-        temp_dir,
-        string_to_int,
-        int_to_string,
-    )
+    n_samples = len(args.bams)
+    n_workers = min(args.threads, n_samples)
+    threads_per_worker = max(1, args.threads // n_samples)
+    cache_manager = pipeline_context.get("cache_manager")
+    annotation_metadata = pipeline_context["annotation_metadata"]
 
+    stale_summary = f"{args.prefix}_prior_adjustment_summary.tsv"
+    if os.path.exists(stale_summary):
+        os.remove(stale_summary)
+
+    preset_thresholds = None
     if args.use_bins:
-        # If the user provided a global binning file, we load it and
-        # OVERWRITE the locally-calculated thresholds in the pipeline_context.
         logging.info(
             f"--- Overwriting local thresholds with global ones from: {args.use_bins} ---"
         )
         try:
             with open(args.use_bins, "r") as f:
                 bin_data = json.load(f)
-                # over-write
-                pipeline_context["global_thresholds"] = bin_data["global_thresholds"]
+                preset_thresholds = bin_data["global_thresholds"]
             logging.info("  Global thresholds loaded and applied successfully.")
         except (FileNotFoundError, KeyError, json.JSONDecodeError) as e:
             logging.error(
                 f"FATAL: Failed to load or parse the binning JSON file. Error: {e}"
             )
             sys.exit(1)
+
+    pool_kwargs = {"processes": n_workers}
+    if pool_initargs is not None:
+        pool_kwargs["initializer"] = init_worker
+        pool_kwargs["initargs"] = pool_initargs
+
+    single_pass = (n_samples == 1) or (preset_thresholds is not None)
+
+    cache_path_map = {}
+    junction_counts_by_sample = {}
+    junction_totals_by_sample = {}
+    sample_scan_stats = {}
+    prior_summaries = []
+
+    if single_pass:
+        logging.info(
+            f".  ->  Running single-pass pipeline for {n_samples} sample(s)..."
+        )
+        work_items = [
+            (
+                bam,
+                args,
+                cache_manager,
+                annotation_metadata,
+                preset_thresholds,
+                threads_per_worker,
+            )
+            for bam in args.bams
+        ]
+        if n_workers == 1 and n_samples == 1 and pool_initargs is None:
+            # Avoid fork/IPC overhead altogether on 1-BAM --threads 1
+            em_outputs = [_single_pass_worker(work_items[0])]
+        else:
+            with mp_ctx.Pool(**pool_kwargs) as pool:
+                em_outputs = pool.map(_single_pass_worker, work_items)
+
+        for out in em_outputs:
+            sname = out["sample_name"]
+            if out.get("cache_path"):
+                cache_path_map[sname] = out["cache_path"]
+            pj_counts = out["per_junction_counts"]
+            junction_counts_by_sample[sname] = {"per_junction_counts": pj_counts}
+            junction_totals_by_sample[sname] = float(sum((pj_counts or {}).values()))
+            sample_scan_stats[sname] = out.get("scan_qc_stats") or {}
+            prior_summaries.append(out.get("prior_summary_stats"))
+
+        if preset_thresholds is not None:
+            pipeline_context["global_thresholds"] = preset_thresholds
+        else:
+            pipeline_context["global_thresholds"] = em_outputs[0][
+                "effective_thresholds"
+            ]
     else:
-        # If no global file is provided
-        logging.info(f"----- Using locally-calculated -----")
-
-    if pipeline_context["global_thresholds"] is None:
-        logging.error(
-            "Failed to calculate or load global thresholds! Cannot proceed to EM."
+        logging.info(
+            f".  ->  Processing {n_samples} samples to calculate thresholds AND stage results..."
         )
-        sys.exit(1)
+        s1_items = [
+            (idx, bam, args, temp_dir, cache_manager, annotation_metadata)
+            for idx, bam in enumerate(args.bams)
+        ]
+        with mp_ctx.Pool(**pool_kwargs) as pool:
+            s1_results = pool.map(_stage1_worker, s1_items)
 
-    # STEP 2: Run EM pipeline using cached results
-    logging.info("\n=== Running EM Pipeline with Cached Results ===")
-    threads_per_worker = max(1, args.threads // len(args.bams))
-    logging.info(f"  -> Allocating {threads_per_worker} threads per sample")
+        expr_arrays = []
+        staging_infos = []
+        for (
+            expr_arr,
+            sname,
+            cpath,
+            sinfo,
+            pj_counts,
+            psummary,
+            qc_stats,
+        ) in s1_results:
+            expr_arrays.append(expr_arr)
+            staging_infos.append(sinfo)
+            if cpath:
+                cache_path_map[sname] = cpath
+            junction_counts_by_sample[sname] = {"per_junction_counts": pj_counts}
+            junction_totals_by_sample[sname] = float(sum((pj_counts or {}).values()))
+            sample_scan_stats[sname] = qc_stats or {}
+            prior_summaries.append(psummary)
 
-    pool_args = []
-    for bam in args.bams:
-        sample_name = get_sample_name_from_bam(bam)
+        del s1_results
 
-        sample_cache_data = pipeline_context["cached_results"].get(sample_name, {})
-
-        global_data = {
-            "global_thresholds": pipeline_context["global_thresholds"],
-            "gene_map": pipeline_context.get("gene_map"),
-            "te_map": pipeline_context.get("te_map"),
-            "cache_manager": pipeline_context.get("cache_manager"),
-        }
-
-        pool_args.append(
-            (sample_cache_data, global_data, bam, args, temp_dir, threads_per_worker)
+        pipeline_context["global_thresholds"] = _compute_thresholds_from_arrays(
+            expr_arrays, n_samples
         )
+        del expr_arrays
 
-    # Process with initialized workers
-    junction_int_to_string = pipeline_context["junction_int_to_string"]
-    gene_map = pipeline_context["gene_map"]
-    te_map = pipeline_context["te_map"]
+        if pipeline_context["global_thresholds"] is None:
+            logging.error(
+                "Failed to calculate or load global thresholds! Cannot proceed to EM."
+            )
+            sys.exit(1)
 
-    with multiprocessing.Pool(
-        processes=min(args.threads, len(args.bams)),
-        initializer=init_worker_downstream,
-        initargs=(
-            int_to_string,
-            string_to_int,
-            gene_map,
-            te_map,
-            junction_int_to_string,
-            pipeline_context["transcript_info"],
-        ),
-    ) as pool:
-        results = pool.map(run_joint_em_for_sample_with_cache_encoded, pool_args)
+        logging.info(
+            f"  Low threshold: {pipeline_context['global_thresholds']['low_threshold']:.2f}, "
+            f"High threshold: {pipeline_context['global_thresholds']['high_threshold']:.2f}"
+        )
+        logging.info("----- Using locally-calculated -----")
+        logging.info("\n=== Running EM Pipeline with Staged Results ===")
+        logging.info(f"  -> Allocating {threads_per_worker} threads per sample")
 
-    # This is where you should add the cache cleanup:
+        s2_items = [
+            (
+                sinfo,
+                pipeline_context["global_thresholds"],
+                bam,
+                args,
+                cache_manager,
+                threads_per_worker,
+            )
+            for sinfo, bam in zip(staging_infos, args.bams)
+        ]
+        with mp_ctx.Pool(**pool_kwargs) as pool:
+            em_outputs = pool.map(_stage2_worker, s2_items)
 
-    # Clean up cache - in light mode also drop junction_metrics (not needed without confidence output)
-    cleanup_keys = [
-        "initial_unique_counts",
-        "modified_unique_counts",
-        "unique_mapper_groups",
-        "junction_evidence",
-        "fragment_length_hist",
-    ]
-    if getattr(args, "light", False):
-        cleanup_keys.append("junction_metrics")
-    for sample_name in pipeline_context["cached_results"]:
-        sample_data = pipeline_context["cached_results"][sample_name]
-        for key in cleanup_keys:
-            if key in sample_data:
-                del sample_data[key]
-    gc.collect()
+    pipeline_context["cache_path_manifest"] = cache_path_map
+    pipeline_context["sample_scan_stats"] = sample_scan_stats
+    pipeline_context["junction_totals_by_sample"] = junction_totals_by_sample
+    _write_prior_summary_rows(args.prefix, prior_summaries)
 
-    unique_results = [res[0] for res in results]
-    multimapper_results = [res[1] for res in results]
-    total_results = [res[2] for res in results]
-    confidence_results = [res[3] for res in results]
-    distinguishability_results = [res[4] for res in results]
-    junction_confidence_results = [res[5] for res in results]
-    pre_em_total_counts = [res[6] for res in results]
+    sample_names = [get_sample_name_from_bam(bam) for bam in args.bams]
+    write_junction_counts(
+        junction_counts_by_sample,
+        sample_names,
+        pipeline_context["junction_int_to_string"],
+        args.prefix,
+    )
+    del junction_counts_by_sample
 
-    for sample_name, sample_data in pipeline_context["cached_results"].items():
-        # Delete equivalence classes - not needed after EM
-        if "unique_mapper_groups" in sample_data:
-            del sample_data["unique_mapper_groups"]
-        if "multimapper_classes" in sample_data:
-            del sample_data["multimapper_classes"]
-
-    gc.collect()
-
-    # STEP 3: Process results - delay decoding for performance
     logging.info("\n=== PROCESSING RESULTS ===")
+    n_total = len(int_to_string)
+    idx_int = np.arange(n_total)
+    str_index = pd.Index(int_to_string)
 
-    # Combine results into DataFrames (still with integer IDs)
-    final_unique_counts = pd.concat(unique_results, axis=1)
-    final_multimapper_counts = pd.concat(multimapper_results, axis=1)
-    final_total_counts = pd.concat(total_results, axis=1)
-    # Clean up individual results to free memory
+    total_mat = np.zeros((n_total, n_samples), dtype=np.float64)
+    sample_length_vectors = {}
+    transcript_conf_summaries = []
+    group_conf_dfs = []
+    competition_results = []
 
-    sample_length_vectors = {
-        sample_name: res[7]
-        for sample_name, res in zip(final_unique_counts.columns, results)
-    }
-    del unique_results
-    del multimapper_results
-    gc.collect()
+    for col_idx, out in enumerate(em_outputs):
+        sname = out["sample_name"]
+        af = out["active_features"]
+        total_mat[af, col_idx] = out["active_total"]
+        sample_length_vectors[sname] = out["length_vector"]
+        if out["transcript_conf_summary_df"] is not None:
+            transcript_conf_summaries.append(out["transcript_conf_summary_df"])
+        if out["sample_group_conf_df"] is not None:
+            group_conf_dfs.append(out["sample_group_conf_df"])
+        if out["competition_dist"] is not None:
+            competition_results.append(out["competition_dist"])
 
-    # Save standard outputs - decode only when writing files
+    final_total_counts = pd.DataFrame(total_mat, index=idx_int, columns=sample_names)
+
     if args.verbose_output:
-        decoded_unique = decode_transcript_ids(final_unique_counts, int_to_string)
-        decoded_unique.to_csv(
+        uniq_mat = np.zeros((n_total, n_samples), dtype=np.float64)
+        for col_idx, out in enumerate(em_outputs):
+            uniq_mat[out["active_features"], col_idx] = out["active_unique"]
+            out["active_unique"] = None
+        pd.DataFrame(uniq_mat, index=str_index, columns=sample_names).to_csv(
             f"{args.prefix}_unique_mapper_EM_counts.tsv.gz",
             sep="\t",
             compression={"method": "gzip", "compresslevel": 1},
         )
-        del decoded_unique
+        del uniq_mat
 
-        decoded_multi = decode_transcript_ids(final_multimapper_counts, int_to_string)
-        decoded_multi.to_csv(
+        multi_mat = np.zeros((n_total, n_samples), dtype=np.float64)
+        for col_idx, out in enumerate(em_outputs):
+            multi_mat[out["active_features"], col_idx] = out["active_multi"]
+            out["active_multi"] = None
+        pd.DataFrame(multi_mat, index=str_index, columns=sample_names).to_csv(
             f"{args.prefix}_multimapper_EM_counts.tsv.gz",
             sep="\t",
             compression={"method": "gzip", "compresslevel": 1},
         )
-        del decoded_multi
-        gc.collect()
+        del multi_mat
 
-    # Decode total counts for main output
-    decoded_total_counts = decode_transcript_ids(final_total_counts, int_to_string)
-    decoded_total_counts.round(6).to_csv(f"{args.prefix}_total_EM_counts.tsv", sep="\t")
+    del em_outputs
+    gc.collect()
 
-    # STEP 4: Save pipeline metadata
+    pd.DataFrame(total_mat.round(6), index=str_index, columns=sample_names).to_csv(
+        f"{args.prefix}_total_EM_counts.tsv", sep="\t"
+    )
+
     threshold_info = {
         "global_thresholds": pipeline_context["global_thresholds"],
-        "samples_processed": [get_sample_name_from_bam(bam) for bam in args.bams],
+        "samples_processed": sample_names,
         "momentum_scaling": {
             "low": args.momentum_scaling[0],
             "medium": args.momentum_scaling[1],
@@ -2200,34 +2925,29 @@ def run_joint_em_pipeline_encoded(
         },
         "convergence_threshold": 0.0001,
         "optimization_method": "cached_results_with_integer_ids",
-        "cached_samples": len(pipeline_context["cached_results"]),
+        "cached_samples": n_samples,
         "junction_aware": True,
         "junction_weight": getattr(args, "junction_weight", 1.0),
         "junction_decay_exponent": getattr(args, "junction_decay_exponent", 1.0),
         "junction_metrics_tracked": True,
         "memory_optimized": True,
         "integer_id_mapping": True,
-        "total_transcript_ids": len(int_to_string),
+        "total_transcript_ids": n_total,
     }
 
     threshold_path = f"{args.prefix}_joint_binning_info.json"
     with open(threshold_path, "w") as f:
         json.dump(threshold_info, f, indent=2)
 
-    # Clean up
-    pipeline_context["cached_results"].clear()
-
-    logging.info(f"✅ Optimized pipeline complete")
+    logging.info("✅ Optimized pipeline complete")
 
     return (
-        final_unique_counts,
-        final_multimapper_counts,
         final_total_counts,
-        confidence_results,
-        distinguishability_results,
-        junction_confidence_results,
-        pre_em_total_counts,
         sample_length_vectors,
+        transcript_conf_summaries,
+        group_conf_dfs,
+        competition_results,
+        str_index,
     )
 
 
@@ -2273,7 +2993,14 @@ def build_argument_parser():
     core_group.add_argument(
         "--paired_end", action="store_true", help="Data is paired-end"
     )
-    core_group.add_argument("--tempdir", help="Directory for temporary files")
+    core_group.add_argument(
+        "--tempdir",
+        help="Directory for the run's temporary files (default: the output "
+        "directory, next to --prefix). A multi-sample run stages every sample "
+        "here between its two stages: about 50 bytes per annotated feature per "
+        "sample without --use_cache (roughly 350 MB per sample for a gene+TE "
+        "annotation, more at high depth), much less with it",
+    )
     core_group.add_argument(
         "--use_bins",
         type=str,
@@ -2335,23 +3062,96 @@ def build_argument_parser():
         "--as_temperature", default=10.0, type=float, help=argparse.SUPPRESS
     )  # softmax temperature for AS weighting
 
-    # --- Group: Aligners that omit NH (minimap2 / long reads) ---
+    # --- Group: Long-read mode & no-NH aligners (minimap2 / pbmm2) ---
     lr_group = parser.add_argument_group(
-        "No-NH aligners: minimap2 / long reads (experimental)",
-        "MAJEC reads alignment multiplicity from the NH tag, which STAR and HISAT2 "
-        "write and minimap2 does not. When NH is absent, multiplicity is derived "
-        "from read names instead, so multimapping reads reach the EM. Long-read "
-        "quantification is experimental: it has been checked for correctness on ONT "
-        "libraries, but its accuracy against dedicated long-read quantifiers has not "
-        "been established. These options need the compiled majec_core builder; the "
-        "pure-Python builder rejects them rather than ignoring them.",
+        "Long-read RNA-seq & no-NH aligners (minimap2 / pbmm2)",
+        "Pass --long_read to run MAJEC's dedicated long-read BAM scanner "
+        "(merged indel blocks, fuzzy splice snapping, outer 5'/3' terminal "
+        "containment tolerance, ts:A/XS:A splice-strand hint, 1/NH junction "
+        "counting, queryname-streaming / compact buffering, and molecule-based "
+        "TPM = CPM), separate from the short-read scanner. --long_read requires "
+        'majec-core, the compiled Rust builder (pip install "majec[rust]"); '
+        "there is no pure-Python long-read mode. The no-NH options "
+        "(--derive_multiplicity on, --lr_score_ratio, --lr_min_mapq) need it too.",
+    )
+    lr_group.add_argument(
+        "--long_read",
+        action="store_true",
+        help="Enable dedicated long-read mode (ONT dRNA/cDNA, PacBio Iso-Seq/Kinnex). "
+        "Implies single-end processing, read-name multiplicity derivation, and "
+        "molecule-count TPM (CPM, no length division). Requires majec-core "
+        "(the compiled Rust builder).",
+    )
+    lr_group.add_argument(
+        "--lr_junc_slop",
+        default=5,
+        type=int,
+        help="With --long_read: splice-junction snapping window and internal exon "
+        "containment tolerance in bp (default: 5)",
+    )
+    lr_group.add_argument(
+        "--lr_term_slop",
+        default=50,
+        type=int,
+        help="With --long_read: outer 5'/3' transcript end overhang tolerance in bp "
+        "for exon containment (default: 50)",
+    )
+    lr_group.add_argument(
+        "--lr_indel_merge",
+        default=20,
+        type=int,
+        help="With --long_read: merge CIGAR aligned blocks separated by insertions "
+        "or deletions up to this many bp (default: 20)",
+    )
+    lr_group.add_argument(
+        "--no_lr_ts_strand",
+        action="store_true",
+        help="With --long_read and --strandedness 0: disable using minimap2 ts:A / "
+        "XS:A splice-motif strand tags",
+    )
+    lr_group.add_argument(
+        "--lr_fsm_prefer",
+        action="store_true",
+        help="With --long_read: prefer Full-Splice-Match transcripts when all "
+        "read junctions match an annotated intron chain",
+    )
+    lr_group.add_argument(
+        "--lr_max_de_diff",
+        default=None,
+        type=float,
+        help="With --long_read: keep secondary alignments whose minimap2 gap-compressed "
+        "divergence (de:f) is within this additive margin of the read's best alignment "
+        "(e.g. 0.005 = within +0.5%% divergence; default: off)",
+    )
+    lr_group.add_argument(
+        "--lr_max_edit_diff",
+        default=3.0,
+        type=float,
+        help="With --long_read: keep secondary alignments within this many extra "
+        "intron-free gap-compressed edits of the read's best alignment "
+        "(E = de * L_max + 0.2 * max(0, 0.9*L_max - L_gc); default: 3.0; "
+        "pass -1 to disable; 0 keeps exact ties only). "
+        "Unlike raw AS, ignores splice-intron penalties (avoiding processed-pseudogene "
+        "bias); unlike de:f alone, does not dilute diagnostic SNPs on long TEs such as "
+        "6 kb L1HS. Skipped automatically if alignments lack de:f (e.g. pbmm2).",
+    )
+    lr_group.add_argument(
+        "--lr_te_min_frac",
+        default=0.25,
+        type=float,
+        help="With --long_read: minimum fraction of a read's aligned bases that must "
+        "overlap a TE locus for that TE to remain a candidate (default: 0.25; "
+        "pass 0 to disable; no-op on gene-only annotations). Prevents long "
+        "intronic/UTR reads from spraying onto short embedded TEs while preserving "
+        "autonomous short (e.g. Alu) and full-length TE transcripts",
     )
     lr_group.add_argument(
         "--derive_multiplicity",
         default="auto",
         choices=["auto", "on", "off"],
-        help="Derive read multiplicity from read names instead of NH. "
-        "'auto' switches on only if none of the first 10,000 mapped "
+        help="Deprecated (removed in 0.4.0); run long-read BAMs with --long_read. "
+        "Derive read multiplicity from read names instead of NH in the "
+        "short-read scanner. 'auto' switches on only if none of the first 10,000 mapped "
         "records carries NH, so short-read runs are unaffected; "
         "'on' forces it; 'off' disables it (default: auto)",
     )
@@ -2417,15 +3217,23 @@ def build_argument_parser():
         help="Overdispersion parameter for junction variance model (default: 0.05)",
     )
     priors_group.add_argument(
+        "--no_coverage_profile",
+        action="store_true",
+        help="Disable empirical per-sample coverage-profile adjustment for junction "
+        "completeness and subset penalties, reverting to the pre-0.3 model "
+        "(required to use legacy --terminal_relax with --library_type)",
+    )
+    priors_group.add_argument(
         "--library_type",
         choices=["dT", "polyA", "random", "none"],
         default="WARNING_UNSPECIFIED",
-        help="Library preparation method; required with --terminal_relax",
+        help="Library preparation method; only required with --no_coverage_profile --terminal_relax",
     )
     priors_group.add_argument(
         "--terminal_relax",
         action="store_true",
-        help="Relaxes completeness penalty at transcript termini based on library type",
+        help="Legacy parametric terminal relaxation (requires --no_coverage_profile "
+        "and --library_type; superseded by the default empirical coverage profile)",
     )
     priors_group.add_argument(
         "--terminal_recovery_rate",
@@ -2470,10 +3278,9 @@ def build_argument_parser():
         "--frag_stats_dir",
         type=str,
         default=None,
-        help="Override: directory of JSON fragment length statistics from "
-        "majec_calc_frag_len (estimated from genomic TLEN), used instead "
-        "of the distribution measured during the scan. Mainly useful for "
-        "reproducing runs made with earlier versions.",
+        help="Deprecated (removed in 0.4.0). Override: directory of JSON fragment "
+        "length statistics from majec_calc_frag_len (estimated from genomic TLEN), "
+        "used instead of the distribution measured during the scan",
     )
     length_group.add_argument(
         "--mean_fragment_length",
@@ -2489,7 +3296,10 @@ def build_argument_parser():
     output_group.add_argument(
         "--output_confidence",
         action="store_true",
-        help="Output confidence metrics based on assignment entropy",
+        help="Write the per-sample confidence metrics, the prior-adjustment "
+        "reports and gene/TE group confidence: everything majec_visualize and "
+        "the confidence modes of majec_prepare_deseq2 need. majec_build_db "
+        "loads them when present but does not require them",
     )
     output_group.add_argument(
         "--confidence_min_expression",
@@ -2505,12 +3315,16 @@ def build_argument_parser():
     output_group.add_argument(
         "--calculate_group_confidence",
         action="store_true",
-        help="Calculate confidence metrics for aggregated gene/TE groups",
+        help="Accepted for compatibility; group confidence is now part of "
+        "--output_confidence",
     )
     output_group.add_argument(
         "--verbose_output",
         action="store_true",
-        help="Generate all detailed breakdown and intermediate files",
+        help="Also write debugging detail: per-sample prior-adjustment reports "
+        "(as with --output_confidence), completeness statistics, dense "
+        "per-sample confidence tables (with --output_confidence) and the "
+        "unique/multimapper split of the EM counts",
     )
     output_group.add_argument(
         "--dump_em_classes",
@@ -2527,8 +3341,9 @@ def build_argument_parser():
     output_group.add_argument(
         "--light",
         action="store_true",
-        help="Light mode: skip prior tracking, confidence metrics, and verbose outputs "
-        "for reduced memory usage and faster execution",
+        help="Write only the count, TPM and junction-count tables and the "
+        "manifest; turns off --output_confidence, --verbose_output and the other "
+        "optional outputs. Counts are identical to a full run",
     )
 
     # --- Group: Caching ---
@@ -2596,10 +3411,25 @@ def validate_args(args):
         )
         sys.exit(1)
 
-    # The no-NH options are implemented in the Rust core only. Caught here as
-    # well as in the builder because this costs nothing and the alternative is
+    # --derive_multiplicity is deprecated with the no-NH mode it controls. When
+    # that mode runs, the builder warns after the scan; warn here for the uses of
+    # the flag that never switch it on.
+    derive = getattr(args, "derive_multiplicity", "auto")
+    if derive == "off" or (derive == "on" and getattr(args, "long_read", False)):
+        logging.warning(DERIVE_MULTIPLICITY_DEPRECATED)
+
+    # Long-read & no-NH options are implemented in the Rust core only. Caught here
+    # as well as in the builder because this costs nothing and the alternative is
     # finding out after the annotation has been parsed.
     if not RUST_AVAILABLE:
+        if getattr(args, "long_read", False):
+            logging.error(
+                "FATAL: --long_read requires majec-core, the compiled Rust builder, "
+                "which is not installed. There is no pure-Python long-read mode. "
+                'Install it with `pip install "majec[rust]"` (or `pip install '
+                "majec-core` into an existing install)."
+            )
+            sys.exit(1)
         lr_asked = []
         if getattr(args, "derive_multiplicity", "auto") == "on":
             lr_asked.append("--derive_multiplicity on")
@@ -2607,11 +3437,37 @@ def validate_args(args):
             lr_asked.append(f"--lr_score_ratio {args.lr_score_ratio}")
         if getattr(args, "lr_min_mapq", None):
             lr_asked.append(f"--lr_min_mapq {args.lr_min_mapq}")
+        if getattr(args, "lr_max_de_diff", None) is not None:
+            lr_asked.append(f"--lr_max_de_diff {args.lr_max_de_diff}")
         if lr_asked:
             logging.error(
                 f"FATAL: {', '.join(lr_asked)} requires the compiled majec_core "
                 "extension, which is not installed. The pure-Python fallback reads "
                 "multiplicity off the NH tag only."
+            )
+            sys.exit(1)
+    elif getattr(args, "long_read", False) and not rust_long_read_available():
+        logging.error(
+            f"FATAL: --long_read requires majec-core with long-read support "
+            f"('{LONG_READ_RULE}'). Upgrade with `pip install -U majec-core`."
+        )
+        sys.exit(1)
+
+    if getattr(args, "long_read", False):
+        if args.paired_end:
+            logging.warning("--long_read is single-end; ignoring --paired_end.")
+            args.paired_end = False
+        if args.lr_junc_slop < 0 or args.lr_term_slop < 0 or args.lr_indel_merge < 0:
+            logging.error(
+                "FATAL: --lr_junc_slop, --lr_term_slop, and --lr_indel_merge must be >= 0."
+            )
+            sys.exit(1)
+        if not (0.0 <= args.lr_te_min_frac <= 1.0):
+            logging.error("FATAL: --lr_te_min_frac must be between 0.0 and 1.0.")
+            sys.exit(1)
+        if args.lr_max_de_diff is not None and not args.lr_max_de_diff >= 0.0:
+            logging.error(
+                "FATAL: --lr_max_de_diff must be >= 0 (omit it to turn the filter off)."
             )
             sys.exit(1)
 
@@ -2622,16 +3478,38 @@ def validate_args(args):
             logging.error("Invalid JSON for --tsl_penalty_values")
             sys.exit(1)
 
-    if args.terminal_relax and args.library_type == "WARNING_UNSPECIFIED":
-        logging.error(
-            "--terminal_relax specified but no --library_type provided. "
-            "Please specify --library_type or remove --terminal_relax"
-        )
-        sys.exit(1)
+    if getattr(args, "no_coverage_profile", False):
+        if args.terminal_relax and args.library_type == "WARNING_UNSPECIFIED":
+            logging.error(
+                "--terminal_relax with --no_coverage_profile requires --library_type. "
+                "Please specify --library_type or remove --terminal_relax"
+            )
+            sys.exit(1)
+    else:
+        ignored = [
+            flag
+            for flag, used in (
+                ("--terminal_relax", args.terminal_relax),
+                ("--library_type", args.library_type != "WARNING_UNSPECIFIED"),
+            )
+            if used
+        ]
+        if ignored:
+            logging.warning(
+                f"{' and '.join(ignored)} {'has' if len(ignored) == 1 else 'have'} no effect: "
+                "the default empirical coverage profile supersedes legacy terminal "
+                "relaxation. Pass --no_coverage_profile --terminal_relax --library_type "
+                "<type> to use the legacy model."
+            )
 
-    if args.calculate_group_confidence and not args.output_confidence:
+    # Group (gene/TE) confidence is part of --output_confidence since 0.3.0; the old
+    # flag is still accepted so existing commands keep working.
+    if args.output_confidence:
+        args.calculate_group_confidence = True
+    elif args.calculate_group_confidence:
         logging.warning(
-            "--calculate_group_confidence requires --output_confidence; disabling group confidence"
+            "--calculate_group_confidence is part of --output_confidence since 0.3.0; "
+            "pass --output_confidence for group confidence. Continuing without it."
         )
         args.calculate_group_confidence = False
 
@@ -2666,6 +3544,7 @@ def validate_args(args):
         # so --frag_stats_dir is no longer the only source; the per-sample source
         # actually used is reported by prepare_length_vector.
         if args.frag_stats_dir:
+            logging.warning(FRAG_STATS_DIR_DEPRECATED)
             logging.info(
                 f"Using fragment length statistics from directory: {args.frag_stats_dir}"
             )
@@ -2682,6 +3561,51 @@ def validate_args(args):
 
 def calculate_tpm(final_counts, sample_length_vectors):
     """Calculate TPM values from final EM counts and per-sample length vectors."""
+    idx = final_counts.index
+    n_rows = len(idx)
+    is_identity = (
+        n_rows > 0
+        and idx.dtype in ["int64", "int32"]
+        and idx[0] == 0
+        and idx[-1] == n_rows - 1
+        and (
+            (isinstance(idx, pd.RangeIndex) and idx.start == 0 and idx.step == 1)
+            or np.array_equal(idx.to_numpy(), np.arange(n_rows))
+        )
+    )
+
+    if is_identity:
+        n_cols = len(final_counts.columns)
+        tpm_mat = np.zeros((n_rows, n_cols), dtype=np.float64)
+        for col_idx, col_name in enumerate(final_counts.columns):
+            lengths_s = sample_length_vectors[col_name]
+            l_idx = lengths_s.index.to_numpy()
+            if (
+                len(l_idx) > 0
+                and l_idx.dtype in ["int64", "int32"]
+                and l_idx[0] >= 0
+                and l_idx[-1] < n_rows
+            ):
+                rpk_arr = np.zeros(n_rows, dtype=np.float64)
+                counts_col = final_counts[col_name].to_numpy(
+                    dtype=np.float64, copy=False
+                )
+                lengths_kb = lengths_s.to_numpy(dtype=np.float64, copy=False) / 1000.0
+                rpk_sub = counts_col[l_idx] / lengths_kb
+                if not np.isfinite(rpk_sub).all():
+                    np.nan_to_num(rpk_sub, copy=False, nan=0.0)
+                rpk_arr[l_idx] = rpk_sub
+                scaling_factor = pd.Series(rpk_arr).sum() / 1_000_000
+                if scaling_factor > 0:
+                    tpm_mat[:, col_idx] = rpk_arr / scaling_factor
+            else:
+                lengths_kb = lengths_s / 1000.0
+                rpk = final_counts[col_name].div(lengths_kb).fillna(0)
+                scaling_factor = rpk.sum() / 1_000_000
+                if scaling_factor > 0:
+                    tpm_mat[:, col_idx] = (rpk / scaling_factor).to_numpy()
+        return pd.DataFrame(tpm_mat, index=idx, columns=final_counts.columns)
+
     tpm_df = pd.DataFrame(index=final_counts.index, dtype=float)
     for col_name in final_counts.columns:
         lengths_kb = sample_length_vectors[col_name] / 1000.0
@@ -2708,12 +3632,21 @@ def main():
             f" EqC builder: Rust majec_core {eqc_builder_info['majec_core_version']} "
             f"(sha256 {str(eqc_builder_info['majec_core_sha256'])[:16]})"
         )
+        problem = core_incompatibility()
+        if problem:
+            logging.error(f"Cannot use the compiled EqC builder: {problem}")
+            sys.exit(1)
     else:
-        logging.warning(
-            " EqC builder: pure-Python pysam fallback (majec_core not installed). "
-            "Results are the same; the BAM scan is roughly 6x slower. "
-            "Install majec-core for the compiled builder."
-        )
+        problem = _missing_eqc_builder()
+        if problem:
+            logging.error(problem)
+            sys.exit(1)
+        if not getattr(args, "long_read", False):  # --long_read stops in validate_args
+            logging.warning(
+                " EqC builder: pure-Python pysam fallback (majec_core not installed). "
+                "Results are the same; the BAM scan is roughly 6x slower. "
+                "Install majec-core for the compiled builder."
+            )
     logging.info(f" Execution command:")
     logging.info(f"  {command_string}")
     logging.info(f"Processing {len(args.bams)} BAM files with {args.threads} threads.")
@@ -2749,300 +3682,463 @@ def main():
     logging.info(f"  -> Loaded annotation: {os.path.basename(args.annotation)}")
     logging.info(f"  -> Total transcripts in annotation: {metadata['n_transcripts']:,}")
 
-    # Check if TSL penalty requested but no TSL data
     if args.use_tsl_penalty and not metadata.get("has_tsl_data", False):
         logging.warning("--use_tsl_penalty specified but annotation has no TSL data")
         logging.warning("TSL penalties will not be applied")
         args.use_tsl_penalty = False
 
-    # Initialize pipeline context with new data
+    cache_manager = None
+    if args.use_cache or args.rebuild_cache:
+        cache_manager = PipelineCache(args.cache_dir)
+        logging.info(f"Cache manager initialized with directory: {args.cache_dir}")
+
+    need_fresh_scan = True
+    if cache_manager and not args.rebuild_cache:
+        need_fresh_scan = not all(
+            cache_manager.is_cache_valid(
+                get_sample_name_from_bam(bam), bam, metadata, args
+            )[0]
+            for bam in args.bams
+        )
+
+    mp_ctx = _mp_context()
+    use_fork_cow = mp_ctx.get_start_method() == "fork"
+
+    n_total = len(int_to_string)
+
+    te_context_codes = None
+    if te_map is not None and len(te_map) > 0:
+        cached_ctx = te_map.attrs.get("te_context_codes")
+        if cached_ctx is not None and len(cached_ctx) == n_total:
+            te_context_codes = cached_ctx
+        else:
+            ctx_t0 = time.time()
+            te_context_codes = classify_te_genomic_context(
+                transcript_info, n_total, exon_index=exon_index
+            )
+            logging.info(
+                f"  -> Classified TE genomic contexts in {time.time() - ctx_t0:.2f}s"
+            )
+
+    # Built before the fork-path gene-body attach below: the TE mask keeps TE
+    # features out of the gene-exon spans used by the scan-time QC counters.
+    te_feature_mask = None
+    if te_map is not None and len(te_map) > 0:
+        te_feature_mask = np.zeros(n_total, dtype=np.uint8)
+        te_ids = te_map["LocusID"].to_numpy(dtype=np.int64, copy=False)
+        valid_te = te_ids[(te_ids >= 0) & (te_ids < n_total)]
+        te_feature_mask[valid_te] = 1
+        if (
+            getattr(args, "long_read", False)
+            and getattr(args, "lr_te_min_frac", 0.0) > 0.0
+        ):
+            logging.info(
+                f"  -> Built long-read TE mask: {int(te_feature_mask.sum()):,} TE features "
+                f"(min read-in-TE fraction={args.lr_te_min_frac:.2f})"
+            )
+
+    if not need_fresh_scan:
+        exon_index = None
+        junction_unstranded = None
+    elif use_fork_cow:
+        gene_bodies = build_gene_body_spans(transcript_info) if RUST_AVAILABLE else None
+        exon_index = ensure_rust_exon_index(
+            exon_index, gene_bodies=gene_bodies, te_feature_mask=te_feature_mask
+        )
+        junction_unstranded = prepare_junction_unstranded_for_rust(junction_unstranded)
+
+    transcript_lengths_arr = None
+    if args.output_tpm and transcript_info and len(transcript_info) == n_total:
+        transcript_lengths_arr = np.ones(n_total, dtype=np.int64)
+        for tid, info in transcript_info.items():
+            if 0 <= tid < n_total:
+                transcript_lengths_arr[tid] = info.get("transcript_length", 1)
+
+    locus_group_arrays = (
+        build_locus_group_arrays(gene_map, te_map, n_total)
+        if args.output_confidence
+        else None
+    )
+    group_csr = (
+        build_group_csr_index(gene_map, te_map)
+        if args.calculate_group_confidence
+        else None
+    )
+    gene_to_transcripts_map = (
+        gene_map.groupby("AggregateID")["LocusID"].apply(list).to_dict()
+        if (
+            args.output_confidence
+            and args.verbose_output
+            and junction_map
+            and gene_map is not None
+        )
+        else None
+    )
+
+    if gene_map is not None:
+        _prepare_map_agg_plan(gene_map, n_total)
+    if te_map is not None:
+        _prepare_map_agg_plan(te_map, n_total)
+
+    active_tx_junc_order = (
+        transcript_junction_order
+        if (args.use_junction_completeness or args.use_subset_penalty)
+        else None
+    )
+
+    use_coverage_profile = not getattr(args, "no_coverage_profile", False) and (
+        args.use_junction_completeness or args.use_subset_penalty
+    )
+    junction_csr = None
+    if use_coverage_profile and active_tx_junc_order and junction_int_to_string:
+        jcsr_t0 = time.time()
+        junction_csr = build_junction_csr(
+            active_tx_junc_order,
+            transcript_info,
+            junction_map,
+            junction_int_to_string,
+            splice_competitor_map=splice_competitor_map,
+            subset_relationships=subset_relationships,
+            n_total=n_total,
+        )
+        if junction_csr is not None:
+            backend = "Rust CSR" if rust_junction_priors_available() else "Python CSR"
+            logging.info(
+                f"  -> Built junction CSR index in {time.time() - jcsr_t0:.2f}s "
+                f"({junction_csr['n_spliced']:,} spliced tx, "
+                f"{len(junction_csr['cal_tx_pos']):,} calibration-eligible, "
+                f"backend={backend})"
+            )
+
     pipeline_context = {
         "junction_map": junction_map,
         "junction_string_to_int": junction_string_to_int,
         "junction_int_to_string": junction_int_to_string,
-        "transcript_junction_order": (
-            transcript_junction_order
-            if (args.use_junction_completeness or args.use_subset_penalty)
-            else None
-        ),
+        "transcript_junction_order": active_tx_junc_order,
         "cached_results": {},
         "global_thresholds": None,
         "gene_map": gene_map,
         "te_map": te_map,
-        "transcript_info": transcript_info,  # Includes TSL and transcript lengths
-        "transcript_expected_junctions": transcript_expected_junctions,  # Not sure if needed anymore
-        "subset_relationships": subset_relationships,  # For competition analysis
-        "splice_competitor_map": splice_competitor_map,  # For competition analysis
+        "transcript_info": transcript_info,
+        "transcript_expected_junctions": transcript_expected_junctions,
+        "subset_relationships": subset_relationships,
+        "splice_competitor_map": splice_competitor_map,
         "exon_index": exon_index,
         "junction_unstranded": junction_unstranded,
+        "junction_csr": junction_csr,
         "annotation_metadata": metadata,
     }
-
-    # Initialize cache manager if using cache
-    if args.use_cache or args.rebuild_cache:
-        cache_manager = PipelineCache(args.cache_dir)
+    if cache_manager is not None:
         pipeline_context["cache_manager"] = cache_manager
-        logging.info(f"Cache manager initialized with directory: {args.cache_dir}")
 
-    # Run pipeline
-    with tempfile.TemporaryDirectory(dir=args.tempdir) as temp_dir:
-        logging.info(f"Using temporary directory: {temp_dir}")
+    worker_init_tuple = (
+        int_to_string,
+        string_to_int,
+        junction_int_to_string,
+        junction_string_to_int,
+        junction_map,
+        active_tx_junc_order,
+        transcript_info,
+        subset_relationships,
+        splice_competitor_map,
+        transcript_expected_junctions,
+        gene_map,
+        te_map,
+        exon_index,
+        junction_unstranded,
+        transcript_lengths_arr,
+        locus_group_arrays,
+        group_csr,
+        gene_to_transcripts_map,
+        junction_csr,
+        te_feature_mask,
+    )
 
-        # Run optimized pipeline with integer IDs. The GTFs named in the
-        # annotation are not needed here: everything quantification uses is in
-        # the precomputed pickle (only the fallback for old v1 pickles re-reads them).
-        results = run_joint_em_pipeline_encoded(
-            pipeline_context, args, temp_dir, string_to_int, int_to_string
-        )
+    # Set globals in parent; under fork workers inherit them zero-copy via CoW
+    init_worker(*worker_init_tuple)
+    pool_initargs = None if use_fork_cow else worker_init_tuple
 
-        if results[0] is None:
-            logging.error("Joint EM pipeline failed")
-            sys.exit(1)
+    if use_fork_cow:
+        gc.collect()
+        gc.freeze()
 
-        (
-            final_unique_counts,
-            final_multimapper_counts,
-            final_total_counts,
-            confidence_results,
-            distinguishability_results,
-            junction_confidence_results,
-            pre_em_total_counts,
-            sample_length_vectors,
-        ) = results
+    try:
+        staging_parent = _staging_parent(args)
+        _check_staging_space(args, staging_parent, n_total)
+        with tempfile.TemporaryDirectory(
+            prefix=f"{os.path.basename(args.prefix) or 'majec'}_tmp_",
+            dir=staging_parent,
+        ) as temp_dir:
+            logging.info(f"Using temporary directory: {temp_dir}")
 
-        run_file_map = (
-            {}
-        )  # per-sample output files; filled in when confidence outputs are written
-        # Save enhanced confidence metrics
-        if args.output_confidence or pipeline_context["junction_map"]:
-            logging.info("Saving comprehensive confidence metrics in parallel...")
+            (
+                final_total_counts,
+                sample_length_vectors,
+                transcript_conf_summaries,
+                group_conf_dfs,
+                competition_results,
+                str_index,
+            ) = run_joint_em_pipeline_encoded(
+                pipeline_context,
+                args,
+                temp_dir,
+                string_to_int,
+                int_to_string,
+                mp_ctx=mp_ctx,
+                pool_initargs=pool_initargs,
+            )
 
-            # Convert DataFrame columns to list of Series for compatibility
-            total_results = [
-                final_total_counts[col] for col in final_total_counts.columns
-            ]
-
-            # Create gene_to_transcripts_map with INTEGER LocusIDs
-            gene_to_transcripts_map = None
-            if pipeline_context["junction_map"]:
-                gene_map = pipeline_context["gene_map"]
-                if gene_map is not None:
-                    # This creates a map with integer transcript IDs!
-                    gene_to_transcripts_map = (
-                        gene_map.groupby("AggregateID")["LocusID"].apply(list).to_dict()
-                    )
-
-            # Prepare arguments for parallel saving
-            pool_args = []
-            for i, sample_counts in enumerate(total_results):
-                sample_name = sample_counts.name
-                sample_pre_em_total_counts = pre_em_total_counts[i]
-                # Get the per-sample junction metrics
-                sample_junction_metrics = (
-                    pipeline_context["cached_results"]
-                    .get(sample_name, {})
-                    .get("junction_metrics", {})
-                )
-
-                # THE REFINED args_tuple:
-                # We pass all the DYNAMIC per-sample data and the SMALL, STATIC config flags.
-                # The LARGE static maps (int_to_string, etc.) have been REMOVED from this tuple.
-                args_tuple = (
-                    sample_name,
-                    sample_counts,
-                    confidence_results[i],
-                    distinguishability_results[i],
-                    junction_confidence_results[i],
-                    sample_junction_metrics,
-                    sample_pre_em_total_counts,
-                    gene_to_transcripts_map,
-                    args.prefix,
-                    args.verbose_output,
-                    int_to_string,
-                    junction_int_to_string,
-                )
-                pool_args.append(args_tuple)
-
-            # Create the Pool. It uses YOUR preferred downstream initializer.
-            # The initargs EXACTLY match the signature of init_worker_downstream.
             if args.output_confidence:
-                with multiprocessing.Pool(
-                    processes=min(args.threads, len(total_results))
-                ) as pool:
-                    # The pool.map call remains the same, passing the list of tuples
-                    parallel_results = pool.map(
-                        process_and_save_sample_outputs, pool_args
-                    )
-
-                parallel_confidence_results = [res[0] for res in parallel_results]
-
-                run_file_map = {}
-                sample_names_from_run = [res[1] for res in parallel_results]
-
-                for sample_name in sample_names_from_run:
-                    # The main process now constructs all the paths.
-                    # This is the single source of truth for naming conventions.
-                    run_file_map[sample_name] = {
-                        "priors": os.path.abspath(
-                            f"{args.prefix}_{sample_name}_prior_adjustments.tsv.gz"
-                        ),
-                        "metrics_sparse": os.path.abspath(
-                            f"{args.prefix}_{sample_name}_transcript_metrics_SPARSE.tsv.gz"
-                        ),
-                        "confidence_dense": os.path.abspath(
-                            f"{args.prefix}_{sample_name}_counts_with_confidence.tsv.gz"
-                        ),
-                        "high_confidence": os.path.abspath(
-                            f"{args.prefix}_{sample_name}_high_confidence_counts.tsv.gz"
-                        ),
-                    }
-
-                # Create comprehensive transcript confidence summary
-                if parallel_confidence_results and any(
-                    r is not None for r in parallel_confidence_results
-                ):
-                    transcript_summary = pd.concat(
-                        [r for r in parallel_confidence_results if r is not None],
-                        axis=1,
-                    )
-
-                    # Decode the integer transcript IDs to strings for the output file
+                if transcript_conf_summaries:
+                    transcript_summary = pd.concat(transcript_conf_summaries, axis=1)
                     transcript_summary = decode_transcript_ids(
                         transcript_summary, int_to_string
                     )
-
                     output_file = f"{args.prefix}_transcript_confidence_summary.tsv.gz"
                     transcript_summary.to_csv(
                         output_file,
                         sep="\t",
                         compression={"method": "gzip", "compresslevel": 1},
                     )
+                    del transcript_summary
                     logging.info(
-                        f"✅ Saved transcript confidence summary for {len(parallel_confidence_results)} samples"
+                        f"✅ Saved transcript confidence summary for {len(transcript_conf_summaries)} samples"
                     )
+                del transcript_conf_summaries
             else:
                 logging.info(
                     "Skipping confidence metrics output as --output_confidence is not set."
                 )
-                run_file_map = {}
 
+            tpm_df = None
             if args.output_tpm:
                 logging.info("Calculating TPM values from final counts...")
                 tpm_df = calculate_tpm(final_total_counts, sample_length_vectors)
-                decoded_tpm_df = decode_transcript_ids(tpm_df, int_to_string)
                 tpm_filepath = f"{args.prefix}_total_EM_TPM.tsv"
-                decoded_tpm_df.round(6).to_csv(tpm_filepath, sep="\t")
+                pd.DataFrame(
+                    tpm_df.to_numpy().round(6),
+                    index=str_index,
+                    columns=tpm_df.columns,
+                ).to_csv(tpm_filepath, sep="\t")
                 logging.info(f"Final TPM estimates saved to: {tpm_filepath}")
 
-            if args.analyze_competition:
-                summary, complex_genes = analyze_competition_patterns(
-                    distinguishability_results,
+            if args.analyze_competition and competition_results:
+                analyze_competition_patterns(
+                    competition_results,
                     args.prefix,
                     int_to_string=int_to_string,
                 )
+            del competition_results
 
-        # --- AGGREGATION STEP ---
-        logging.info("Aggregating final counts by gene symbol and TE subfamily...")
-        gene_map = pipeline_context["gene_map"]
-        te_map = pipeline_context["te_map"]
-
-        # Emit genomic coordinates for each individual TE locus (opt-in; ~4.7M rows for hg38 rmsk)
-        if te_map is not None and args.te_coordinates:
-            write_te_locus_coordinates(
-                pipeline_context.get("transcript_info"),
-                int_to_string,
-                te_map,
-                args.prefix,
-            )
-
-        if gene_map is not None:
-            final_aggregated_counts = _aggregate_genes_and_tes(
-                final_total_counts, gene_map, te_map
-            )
-
-            if not final_aggregated_counts.empty:
-                agg_filepath = f"{args.prefix}_total_EM_aggregated_counts.tsv"
-                final_aggregated_counts.to_csv(agg_filepath, sep="\t")
-                logging.info(
-                    f"Final aggregated counts saved to: {agg_filepath} ({len(final_aggregated_counts)} groups)"
-                )
-            else:
-                logging.error("No aggregated counts to save!")
-
-            # Gene/TE level TPM aggregation
-            if not final_aggregated_counts.empty and args.output_tpm:
-                logging.info("Aggregating TPMs by gene symbol and TE subfamily...")
-                final_aggregated_tpm = _aggregate_genes_and_tes(
-                    tpm_df, gene_map, te_map
+            # --- AGGREGATION STEP ---
+            logging.info("Aggregating final counts by gene symbol and TE subfamily...")
+            if te_map is not None and args.te_coordinates:
+                write_te_locus_coordinates(
+                    transcript_info,
+                    int_to_string,
+                    te_map,
+                    args.prefix,
+                    te_context_codes=te_context_codes,
                 )
 
-                if not final_aggregated_tpm.empty:
-                    agg_tpm_filepath = f"{args.prefix}_total_EM_aggregated_TPM.tsv"
-                    final_aggregated_tpm.to_csv(agg_tpm_filepath, sep="\t")
-                    logging.info(f"Final aggregated TPMs saved to: {agg_tpm_filepath}")
+            final_aggregated_counts = None
+            sample_qc_warnings = []
+            if gene_map is not None:
+                final_aggregated_counts = _aggregate_genes_and_tes(
+                    final_total_counts, gene_map, te_map
+                )
 
-            # Add group confidence metrics (using integer versions)
-            if args.calculate_group_confidence and not final_aggregated_counts.empty:
-                logging.info("\n=== CALCULATING GROUP-LEVEL CONFIDENCE METRICS ===")
-                try:
-                    group_metrics = run_group_confidence_from_pipeline_parallel_optimized(
-                        final_total_counts=final_total_counts,  # Integer IDs
-                        final_aggregated_counts=final_aggregated_counts,
-                        confidence_results=confidence_results,  # Integer IDs
-                        distinguishability_results=distinguishability_results,  # Integer IDs
-                        junction_confidence_results=junction_confidence_results,  # Integer IDs
-                        gene_map=gene_map,  # Integer IDs
-                        te_map=te_map,  # Integer IDs
-                        args=args,
-                        int_to_string=int_to_string,
-                        string_to_int=string_to_int,
+                if not final_aggregated_counts.empty:
+                    agg_filepath = f"{args.prefix}_total_EM_aggregated_counts.tsv"
+                    final_aggregated_counts.to_csv(agg_filepath, sep="\t")
+                    logging.info(
+                        f"Final aggregated counts saved to: {agg_filepath} ({len(final_aggregated_counts)} groups)"
                     )
-                except Exception as e:
-                    logging.error(f"Failed to calculate group confidence metrics: {e}")
-                    import traceback
+                else:
+                    logging.error("No aggregated counts to save!")
 
-                    traceback.print_exc()
-        else:
-            logging.error(
-                "Could not perform final aggregation due to GTF parsing errors."
-            )
+                _, sample_qc_warnings, _ = build_and_write_sample_qc(
+                    final_total_counts=final_total_counts,
+                    final_aggregated_counts=final_aggregated_counts,
+                    sample_scan_stats=pipeline_context.get("sample_scan_stats"),
+                    junction_totals_by_sample=pipeline_context.get(
+                        "junction_totals_by_sample"
+                    ),
+                    te_context_codes=te_context_codes,
+                    gene_map=gene_map,
+                    te_map=te_map,
+                    strandedness=args.strandedness,
+                    long_read=bool(getattr(args, "long_read", False)),
+                    prefix=args.prefix,
+                )
+
+                if (
+                    not final_aggregated_counts.empty
+                    and args.output_tpm
+                    and tpm_df is not None
+                ):
+                    logging.info("Aggregating TPMs by gene symbol and TE subfamily...")
+                    final_aggregated_tpm = _aggregate_genes_and_tes(
+                        tpm_df, gene_map, te_map
+                    )
+                    if not final_aggregated_tpm.empty:
+                        agg_tpm_filepath = f"{args.prefix}_total_EM_aggregated_TPM.tsv"
+                        final_aggregated_tpm.to_csv(agg_tpm_filepath, sep="\t")
+                        logging.info(
+                            f"Final aggregated TPMs saved to: {agg_tpm_filepath}"
+                        )
+                    del final_aggregated_tpm
+
+                if (
+                    args.calculate_group_confidence
+                    and not final_aggregated_counts.empty
+                    and group_csr is not None
+                ):
+                    logging.info("\n=== CALCULATING GROUP-LEVEL CONFIDENCE METRICS ===")
+                    try:
+                        gc_write_start = time.time()
+                        if len(final_aggregated_counts) != len(group_csr["group_ids"]):
+                            agg_set = set(final_aggregated_counts.index)
+                            group_conf_dfs = [
+                                d[d["group_id"].isin(agg_set)].reset_index(drop=True)
+                                for d in group_conf_dfs
+                            ]
+                        strategy = (
+                            "group-parallel"
+                            if len(args.bams) == 1
+                            else "sample-parallel"
+                        )
+                        write_group_confidence_outputs(
+                            sample_dfs=group_conf_dfs,
+                            total_groups=len(final_aggregated_counts),
+                            n_gene_groups=group_csr["n_gene_groups"],
+                            n_te_groups=group_csr["n_te_groups"],
+                            n_samples=len(args.bams),
+                            n_processes=args.threads,
+                            processing_time=time.time() - gc_write_start,
+                            output_prefix=args.prefix,
+                            log_weight=getattr(
+                                args, "group_confidence_log_weight", False
+                            ),
+                            dominance_threshold=getattr(
+                                args, "group_confidence_dominance_threshold", 0.5
+                            ),
+                            min_expression_threshold=getattr(
+                                args, "confidence_min_expression", 1.0
+                            ),
+                            compression_level=1,
+                            strategy=strategy,
+                        )
+                    except Exception as e:
+                        logging.error(
+                            f"Failed to calculate group confidence metrics: {e}"
+                        )
+                        traceback.print_exc()
+                del group_conf_dfs
+            else:
+                logging.error(
+                    "Could not perform final aggregation due to GTF parsing errors."
+                )
+    finally:
+        if use_fork_cow:
+            gc.unfreeze()
 
     # Write the run manifest on every run. It records the version and the EqC
     # builder (provenance) as well as the files majec_build_db ingests. Without
     # caching, cache_files is empty and majec_build_db skips the junction tables.
     manifest_path = f"{args.prefix}_run_manifest.json"
+
+    def _written(paths):
+        """key -> absolute path, for the files this run actually wrote."""
+        return {k: os.path.abspath(v) for k, v in paths.items() if os.path.exists(v)}
+
+    summary_files = _written(
+        {
+            "transcript_counts": f"{args.prefix}_total_EM_counts.tsv",
+            "transcript_tpm": f"{args.prefix}_total_EM_TPM.tsv",
+            "aggregated_counts": f"{args.prefix}_total_EM_aggregated_counts.tsv",
+            "aggregated_tpm": f"{args.prefix}_total_EM_aggregated_TPM.tsv",
+            "junction_counts": f"{args.prefix}_junction_counts.tsv",
+            "group_confidence": f"{args.prefix}_group_confidence_comprehensive.tsv.gz",
+            "transcript_confidence_summary": f"{args.prefix}_transcript_confidence_summary.tsv.gz",
+            "prior_adjustment_summary": f"{args.prefix}_prior_adjustment_summary.tsv",
+            "te_locus_coordinates": f"{args.prefix}_TE_locus_coordinates.tsv",
+            "sample_qc": f"{args.prefix}_sample_qc.tsv",
+        }
+    )
+    # Built from the sample list, not from the confidence step, so prior-adjustment
+    # reports from a --verbose_output run without --output_confidence are listed too.
+    per_sample_files = {}
+    for bam in args.bams:
+        sample_name = get_sample_name_from_bam(bam)
+        written = _written(
+            {
+                "priors": f"{args.prefix}_{sample_name}_prior_adjustments.tsv.gz",
+                "metrics_sparse": f"{args.prefix}_{sample_name}_transcript_metrics_SPARSE.tsv.gz",
+                "confidence_dense": f"{args.prefix}_{sample_name}_counts_with_confidence.tsv.gz",
+                "high_confidence": f"{args.prefix}_{sample_name}_high_confidence_counts.tsv.gz",
+            }
+        )
+        if written:
+            per_sample_files[sample_name] = written
+
+    def _jsonable(value):
+        try:
+            json.dumps(value)
+            return value
+        except TypeError:
+            return str(value)
+
     manifest_data = {
         "run_prefix": args.prefix,
         "majec_version": MAJEC_VERSION,
         "eqc_builder": eqc_builder_info,
         "run_timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "annotation_file": os.path.abspath(args.annotation),
-        "cache_files": pipeline_context.get("cache_path_manifest") or {},
-        "summary_files": {
-            "transcript_counts": os.path.abspath(f"{args.prefix}_total_EM_counts.tsv"),
-            "transcript_tpm": os.path.abspath(f"{args.prefix}_total_EM_TPM.tsv"),
-            "aggregated_counts": os.path.abspath(
-                f"{args.prefix}_total_EM_aggregated_counts.tsv"
-            ),
-            "aggregated_tpm": os.path.abspath(
-                f"{args.prefix}_total_EM_aggregated_TPM.tsv"
-            ),
-            "group_confidence": os.path.abspath(
-                f"{args.prefix}_group_confidence_comprehensive.tsv.gz"
-            ),
+        "samples": [get_sample_name_from_bam(bam) for bam in args.bams],
+        # what was written, so majec_build_db and majec_visualize can say which
+        # flag a missing table needs
+        "outputs": {
+            "light": bool(getattr(args, "light", False)),
+            "output_tpm": bool(args.output_tpm),
+            "output_confidence": bool(args.output_confidence),
+            "verbose_output": bool(args.verbose_output),
+            "te_coordinates": bool(args.te_coordinates),
+            "use_cache": bool(args.use_cache or args.rebuild_cache),
         },
-        "per_sample_files": run_file_map,
-    }
-    if args.te_coordinates:
-        manifest_data["summary_files"]["te_locus_coordinates"] = os.path.abspath(
-            f"{args.prefix}_TE_locus_coordinates.tsv"
-        )
-    # Add error handling in case some files weren't generated
-    for key, path in manifest_data["summary_files"].items():
-        if not os.path.exists(path):
-            logging.warning(
-                f"Manifest warning: summary file for '{key}' not found at '{path}'."
+        "junction_counts": "fragment_1/NH",
+        "long_read": bool(getattr(args, "long_read", False)),
+        "tpm_normalization": (
+            "cpm_uniform_length"
+            if (
+                getattr(args, "long_read", False)
+                and not args.frag_stats_dir
+                and not args.mean_fragment_length
             )
+            else "effective_length"
+        ),
+        "coverage_profile": (
+            {
+                "enabled": True,
+                "backend": "rust" if rust_junction_priors_available() else "python",
+            }
+            if use_coverage_profile and junction_csr is not None
+            # "none": neither completeness nor subset penalties ran.
+            else {
+                "enabled": False,
+                "backend": (
+                    "legacy"
+                    if (args.use_junction_completeness or args.use_subset_penalty)
+                    else "none"
+                ),
+            }
+        ),
+        "arguments": {k: _jsonable(v) for k, v in sorted(vars(args).items())},
+        "cache_files": pipeline_context.get("cache_path_manifest") or {},
+        "summary_files": summary_files,
+        "per_sample_files": per_sample_files,
+        "sample_qc_warnings": sample_qc_warnings,
+    }
 
     with open(manifest_path, "w") as f:
         json.dump(manifest_data, f, indent=4)  # Use indent=4 for better readability

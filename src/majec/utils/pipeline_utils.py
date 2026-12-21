@@ -104,6 +104,37 @@ def get_sample_name_from_bam(bam_path):
     return sample_name
 
 
+# Annotation metadata flag: transcript_length is the sum of 1-based inclusive exon
+# lengths (end - start + 1). Annotations written before 0.3.0 lack it.
+TRANSCRIPT_LENGTH_FLAG = "transcript_length_inclusive"
+
+
+def correct_transcript_lengths(annotation_data):
+    """Correct the transcript lengths of an annotation built before 0.3.0, in place.
+
+    Those annotations stored transcript_length = sum(end - start) over 1-based
+    inclusive GTF exons, one base short per exon. Lengths only enter TPM (effective
+    lengths) and the optional --use_unique_floor, never the counts. Adds n_exons to
+    each length unless the metadata marks inclusive lengths, then sets the mark, so a
+    second call does nothing. Returns (number corrected, number left as stored because
+    the entry has no n_exons).
+    """
+    meta = annotation_data.setdefault("metadata", {})
+    if meta.get(TRANSCRIPT_LENGTH_FLAG):
+        return 0, 0
+    n_fixed = n_missing = 0
+    for info in (annotation_data.get("transcript_info") or {}).values():
+        n_exons = info.get("n_exons")
+        if n_exons is None or "transcript_length" not in info:
+            n_missing += 1
+            continue
+        if n_exons > 0:
+            info["transcript_length"] = int(info["transcript_length"]) + int(n_exons)
+            n_fixed += 1
+    meta[TRANSCRIPT_LENGTH_FLAG] = True
+    return n_fixed, n_missing
+
+
 def calculate_effective_length_distributional(transcript_lengths, frag_mean, frag_sd):
     """
     Calculates effective lengths with scipy truncnorm or numpy fallback.
@@ -275,16 +306,94 @@ def create_convergence_groups(pipeline_context, theta, percentile_thresholds=[25
     return groups
 
 
+def encode_eqc_groups_for_em(grouped_data, feat_to_pos):
+    """Pre-encode equivalence classes onto 0..n_active-1 positions for fast,
+    bit-identical E-steps without per-iteration dict conversion or Series writes."""
+    n_total = len(feat_to_pos)
+    feat_to_pos_list = feat_to_pos.tolist()
+    encoded = []
+    for feature_key, read_count in grouped_data.items():
+        rc = float(read_count)
+        if len(feature_key) == 1:
+            feat = next(iter(feature_key))
+            pos0 = feat_to_pos_list[feat] if 0 <= feat < n_total else -1
+            if pos0 >= 0:
+                encoded.append((True, pos0, rc))
+        else:
+            pos_tuple = tuple(
+                feat_to_pos_list[f] if 0 <= f < n_total else -1 for f in feature_key
+            )
+            k = len(pos_tuple)
+            encoded.append((False, pos_tuple, rc, 1e-6 * k * 1.1, rc / k))
+    return (True, encoded)
+
+
 def expectation_step_grouped(grouped_data, current_priors, pseudo_count=1e-6):
     """
     Args:
-        grouped_data: Dict mapping feature_tuple -> read_count
+        grouped_data: Dict mapping feature_tuple -> read_count, or pre-encoded tuple
         current_priors: Series with current abundance estimates
         pseudo_count: Small value to prevent division by zero
 
     Returns:
-        Series with new expected counts (same as original)
+        Series with new expected counts (bit-identical to original)
     """
+    if (
+        isinstance(grouped_data, tuple)
+        and len(grouped_data) == 2
+        and grouped_data[0] is True
+    ):
+        theta_list = current_priors.tolist()
+        out = [0.0] * len(theta_list)
+        if pseudo_count == 1e-6:
+            for item in grouped_data[1]:
+                if item[0]:
+                    out[item[1]] += item[2]
+                else:
+                    _, pos_tuple, rc, min_tw, unif = item
+                    weights = [
+                        (
+                            theta_list[p]
+                            if (p >= 0 and theta_list[p] > pseudo_count)
+                            else pseudo_count
+                        )
+                        for p in pos_tuple
+                    ]
+                    total_weight = sum(weights)
+                    if total_weight > min_tw:
+                        for p, w in zip(pos_tuple, weights):
+                            if p >= 0:
+                                out[p] += (w / total_weight) * rc
+                    else:
+                        for p in pos_tuple:
+                            if p >= 0:
+                                out[p] += unif
+        else:
+            for item in grouped_data[1]:
+                if item[0]:
+                    out[item[1]] += item[2]
+                else:
+                    _, pos_tuple, rc, _, unif = item
+                    min_tw = pseudo_count * len(pos_tuple) * 1.1
+                    weights = [
+                        (
+                            theta_list[p]
+                            if (p >= 0 and theta_list[p] > pseudo_count)
+                            else pseudo_count
+                        )
+                        for p in pos_tuple
+                    ]
+                    total_weight = sum(weights)
+                    if total_weight > min_tw:
+                        for p, w in zip(pos_tuple, weights):
+                            if p >= 0:
+                                out[p] += (w / total_weight) * rc
+                    else:
+                        for p in pos_tuple:
+                            if p >= 0:
+                                out[p] += unif
+        return pd.Series(out, index=current_priors.index, dtype=np.float64)
+
     priors_dict = current_priors.to_dict()
     apportioned_dict = defaultdict(float)
 
@@ -308,15 +417,15 @@ def expectation_step_grouped(grouped_data, current_priors, pseudo_count=1e-6):
                 for feat in features:
                     apportioned_dict[feat] += uniform_allocation
 
-    # Convert back to Series (same as original)
-    new_counts = pd.Series(0.0, index=current_priors.index, dtype=np.float64)
-
-    # Efficient update without intermediate Series creation
+    idx_vals = current_priors.index.tolist()
+    pos_map = {feat: i for i, feat in enumerate(idx_vals)}
+    out_arr = np.zeros(len(idx_vals), dtype=np.float64)
     for feat, count in apportioned_dict.items():
-        if feat in new_counts.index:
-            new_counts[feat] = count
+        pos = pos_map.get(feat)
+        if pos is not None:
+            out_arr[pos] = count
 
-    return new_counts
+    return pd.Series(out_arr, index=current_priors.index, dtype=np.float64)
 
 
 def standard_em_step(theta, unique_groups, multi_groups, previous_multi_counts):

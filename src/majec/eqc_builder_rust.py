@@ -26,6 +26,44 @@ except ImportError:
     majec_core = None
     RUST_AVAILABLE = False
 
+# The junction-count rule this version of majec needs from the compiled core
+# (per fragment, weighted 1/NH; since 0.3.0). A majec-core older than 0.3.0
+# counts per alignment record under the same result key and does not export the
+# constant, so it is refused rather than silently used.
+JUNCTION_COUNT_RULE = "fragment_1/NH"
+LONG_READ_RULE = "lr_v2"
+
+# The short-read scanner's no-NH mode predates --long_read, which supersedes it.
+DERIVE_MULTIPLICITY_DEPRECATED = (
+    "The short-read scanner's no-NH mode (multiplicity derived from read names, "
+    "switched on for BAMs without NH tags or by --derive_multiplicity) is deprecated "
+    "and will be removed in 0.4.0, together with --derive_multiplicity. BAMs without "
+    "NH tags usually come from long-read aligners such as minimap2 or pbmm2: run "
+    "them with --long_read."
+)
+
+
+def rust_long_read_available():
+    """Return True if the installed majec_core exposes the v0.3 dedicated long-read scanner."""
+    return (
+        majec_core is not None
+        and getattr(majec_core, "LONG_READ_RULE", None) == LONG_READ_RULE
+    )
+
+
+def core_incompatibility():
+    """None if the installed majec_core is usable, else the reason it is not."""
+    if majec_core is None:
+        return None
+    rule = getattr(majec_core, "JUNCTION_COUNT_RULE", None)
+    if rule == JUNCTION_COUNT_RULE:
+        return None
+    return (
+        f"the installed majec-core counts junctions as {rule or 'per alignment record (0.2.0 or older)'}, "
+        f"but this version of majec needs '{JUNCTION_COUNT_RULE}'. Upgrade it with "
+        f"`pip install -U majec-core` (or uninstall it to use the slower pure-Python builder)."
+    )
+
 
 def builder_provenance():
     """Describe the EqC builder this process will use, for the log and the run manifest.
@@ -78,7 +116,75 @@ def builder_provenance():
     }
 
 
-# Long-read multiplicity handling lives entirely in the Rust core: deriving
+def _attach_gene_bodies(rust_index, gene_bodies, te_feature_mask, log_prefix):
+    """Attach gene-body / gene-exon spans for the scan-time pre-mRNA / gDNA counters.
+
+    The TE mask keeps TE features out of the gene-exon spans, so a read antisense to
+    an intronic TE is counted as intronic antisense, not exonic antisense.
+    """
+    mask = (
+        np.ascontiguousarray(te_feature_mask, dtype=np.uint8)
+        if te_feature_mask is not None
+        else None
+    )
+    rust_index.set_gene_bodies(gene_bodies, te_feature_mask=mask)
+    logging.info(
+        f"{log_prefix}  Rust gene-body QC index attached: {len(gene_bodies):,} genes"
+        f"{'' if mask is not None else ' (no TE mask: every feature counts as a gene exon)'}"
+    )
+
+
+def ensure_rust_exon_index(
+    exon_index, log_prefix="", gene_bodies=None, te_feature_mask=None
+):
+    """Convert Python ExonIntervalIndex to Rust once so forked workers share it."""
+    if not RUST_AVAILABLE or exon_index is None:
+        return exon_index
+    if isinstance(exon_index, majec_core.ExonIntervalIndex):
+        if (
+            gene_bodies
+            and hasattr(exon_index, "set_gene_bodies")
+            and not getattr(exon_index, "has_gene_bodies", False)
+        ):
+            _attach_gene_bodies(exon_index, gene_bodies, te_feature_mask, log_prefix)
+        return exon_index
+
+    logging.info(f"{log_prefix}Converting Python ExonIntervalIndex to Rust...")
+    exon_records = []
+    for (chrom, strand_val), bin_map in exon_index.bins.items():
+        strand = strand_val if isinstance(strand_val, str) else chr(strand_val)
+        seen = set()
+        for bin_idx, intervals in bin_map.items():
+            for start, end, tx_int in intervals:
+                key3 = (start, end, tx_int)
+                if key3 not in seen:
+                    seen.add(key3)
+                    exon_records.append((tx_int, chrom, start, end, strand))
+    rust_index = majec_core.ExonIntervalIndex.from_annotation(exon_records)
+    logging.info(f"{log_prefix}  Rust exon index built: {rust_index.n_exons:,} exons")
+    if gene_bodies and hasattr(rust_index, "set_gene_bodies"):
+        _attach_gene_bodies(rust_index, gene_bodies, te_feature_mask, log_prefix)
+    return rust_index
+
+
+def prepare_junction_unstranded_for_rust(junction_unstranded):
+    """Convert any set values in junction_unstranded to lists once for PyO3.
+
+    Only when the compiled builder will run: the pure-Python builder needs the
+    sets (set.intersection), so without majec_core the lookup is left as is."""
+    if not RUST_AVAILABLE:
+        return junction_unstranded
+    if not junction_unstranded:
+        return {}
+    first_val = next(iter(junction_unstranded.values()))
+    if isinstance(first_val, list):
+        return junction_unstranded
+    return {
+        k: (list(v) if isinstance(v, set) else v)
+        for k, v in junction_unstranded.items()
+    }
+
+
 # multiplicity by read name needs a whole-file alignment buffer and an AS filter
 # that the pysam builder does not implement. Rather than accept the options and
 # quietly return the pre-0.2.0 answer — every read unique, every secondary
@@ -87,8 +193,12 @@ def builder_provenance():
 # 'off' and 'auto' pass through. 'off' is exactly what the pysam builder does,
 # and 'auto' cannot probe from here, so it degrades to 'off'; the pysam scan
 # warns on its own if the BAM turns out to carry no NH.
-def _reject_lr_options(derive_multiplicity, lr_score_ratio, lr_min_mapq):
+def _reject_lr_options(
+    derive_multiplicity, lr_score_ratio, lr_min_mapq, long_read=False
+):
     asked = []
+    if long_read:
+        asked.append("--long_read")
     if derive_multiplicity is True:
         asked.append("--derive_multiplicity on")
     if lr_score_ratio:
@@ -122,6 +232,17 @@ def run_junction_eqc_builder(
     derive_multiplicity=None,
     lr_score_ratio=0.0,
     lr_min_mapq=None,
+    long_read=False,
+    lr_junc_slop=5,
+    lr_term_slop=50,
+    lr_indel_merge=20,
+    lr_use_ts_strand=True,
+    lr_fsm_prefer=False,
+    lr_max_de_diff=None,
+    lr_max_edit_diff=None,
+    lr_te_min_frac=0.0,
+    te_feature_mask=None,
+    gene_bodies=None,
 ):
     """
     High-level entry point: BAM -> standard pipeline payload.
@@ -142,7 +263,9 @@ def run_junction_eqc_builder(
     """
     # Fall back to Python if Rust not available
     if not RUST_AVAILABLE:
-        _reject_lr_options(derive_multiplicity, lr_score_ratio, lr_min_mapq)
+        _reject_lr_options(
+            derive_multiplicity, lr_score_ratio, lr_min_mapq, long_read=long_read
+        )
         logging.warning("majec_core not installed, falling back to Python eqc_builder")
         from majec.eqc_builder import run_junction_eqc_builder as _python_impl
 
@@ -163,65 +286,95 @@ def run_junction_eqc_builder(
         )
 
     log_prefix = f"[{sample_name}] " if sample_name else ""
-    logging.info(f"{log_prefix}Starting Rust junction-aware EqC builder on {bam_path}")
+    if long_read:
+        if not rust_long_read_available():
+            raise RuntimeError(
+                "--long_read requires majec-core with long-read support "
+                f"('{LONG_READ_RULE}'). Upgrade with `pip install -U majec-core`."
+            )
+        logging.info(
+            f"{log_prefix}Starting Rust long-read junction-aware EqC builder on {bam_path}"
+        )
+    else:
+        logging.info(
+            f"{log_prefix}Starting Rust junction-aware EqC builder on {bam_path}"
+        )
     if use_alignment_scoring:
         logging.info(
             f"{log_prefix}AS-weighted multimapper scoring enabled (tau={as_temperature})"
         )
 
-    # Convert Python ExonIntervalIndex to Rust if needed
-    if not isinstance(exon_index, majec_core.ExonIntervalIndex):
-        logging.info(f"{log_prefix}Converting Python ExonIntervalIndex to Rust...")
-        exon_records = []
-        for (chrom, strand_val), bin_map in exon_index.bins.items():
-            strand = strand_val if isinstance(strand_val, str) else chr(strand_val)
-            seen = set()
-            for bin_idx, intervals in bin_map.items():
-                for start, end, tx_int in intervals:
-                    key = (tx_int, chrom, start, end, strand)
-                    if key not in seen:
-                        seen.add(key)
-                        exon_records.append(key)
-        exon_index = majec_core.ExonIntervalIndex.from_annotation(exon_records)
-        logging.info(
-            f"{log_prefix}  Rust exon index built: {exon_index.n_exons:,} exons"
-        )
-
-    # Ensure junction_unstranded values are lists (Rust expects Vec<u32>)
-    junc_for_rust = {}
-    for k, v in junction_unstranded.items():
-        if isinstance(v, set):
-            junc_for_rust[k] = list(v)
-        else:
-            junc_for_rust[k] = v
+    exon_index = ensure_rust_exon_index(
+        exon_index,
+        log_prefix=log_prefix,
+        gene_bodies=gene_bodies,
+        te_feature_mask=te_feature_mask,
+    )
+    junc_for_rust = prepare_junction_unstranded_for_rust(junction_unstranded)
 
     start_time = time.time()
 
-    # Call Rust process_bam
-    raw = majec_core.process_bam(
-        bam_path,
-        exon_index,
-        junc_for_rust,
-        strandedness=strandedness,
-        paired_end=paired_end,
-        min_mapq=min_mapq,
-        use_alignment_scoring=use_alignment_scoring,
-        as_temperature=as_temperature,
-        derive_multiplicity=derive_multiplicity,
-        lr_score_ratio=lr_score_ratio,
-        lr_min_mapq=lr_min_mapq,
+    problem = core_incompatibility()
+    if problem:
+        raise RuntimeError(problem)
+
+    te_mask_arr = (
+        np.ascontiguousarray(te_feature_mask, dtype=np.uint8)
+        if te_feature_mask is not None
+        else None
     )
+
+    # Dispatch cleanly: short reads stay on the untouched process_bam hot loop;
+    # --long_read uses the dedicated process_bam_long_read scanner.
+    if long_read:
+        raw = majec_core.process_bam_long_read(
+            bam_path,
+            exon_index,
+            junc_for_rust,
+            strandedness=strandedness,
+            min_mapq=min_mapq,
+            use_alignment_scoring=use_alignment_scoring,
+            as_temperature=as_temperature,
+            lr_score_ratio=lr_score_ratio,
+            lr_min_mapq=lr_min_mapq,
+            lr_junc_slop=int(lr_junc_slop),
+            lr_term_slop=int(lr_term_slop),
+            lr_indel_merge=int(lr_indel_merge),
+            lr_use_ts_strand=bool(lr_use_ts_strand),
+            lr_fsm_prefer=bool(lr_fsm_prefer),
+            lr_max_de_diff=lr_max_de_diff,
+            lr_max_edit_diff=lr_max_edit_diff,
+            lr_te_min_frac=float(lr_te_min_frac),
+            te_feature_mask=te_mask_arr,
+        )
+    else:
+        sr_kwargs = dict(
+            strandedness=strandedness,
+            paired_end=paired_end,
+            min_mapq=min_mapq,
+            use_alignment_scoring=use_alignment_scoring,
+            as_temperature=as_temperature,
+            derive_multiplicity=derive_multiplicity,
+            lr_score_ratio=lr_score_ratio,
+            lr_min_mapq=lr_min_mapq,
+        )
+        if hasattr(exon_index, "set_gene_bodies"):
+            sr_kwargs["te_feature_mask"] = te_mask_arr
+        raw = majec_core.process_bam(
+            bam_path,
+            exon_index,
+            junc_for_rust,
+            **sr_kwargs,
+        )
 
     bam_elapsed = time.time() - start_time
     stats = raw["stats"]
     logging.info(
         f"{log_prefix}Rust BAM scan: {stats['total_reads']:,} reads in {bam_elapsed:.1f}s "
-        f"({stats['total_reads']/bam_elapsed/1000:.0f}K/s)"
+        f"({stats['total_reads']/max(bam_elapsed, 1e-6)/1000:.0f}K/s)"
     )
 
-    # No-NH (long-read) mode. Reported unconditionally when it fires, because it
-    # changes what "unique" means for the whole run and the pipeline is otherwise
-    # silent about having switched.
+    # No-NH / long-read mode diagnostics.
     if stats.get("multiplicity_derived"):
         buffered = stats.get("lr_reads_buffered", 0)
         n_uniq = stats.get("lr_reads_unique", 0)
@@ -229,19 +382,48 @@ def run_junction_eqc_builder(
         dropped = stats.get("lr_alignments_dropped", 0)
         rescued = stats.get("lr_multi_rescued_low_mapq", 0)
         pct = lambda x: f"{x/buffered*100:.1f}%" if buffered else "n/a"
-        # An AS filter is off by default: it decides how DECISIVE the builder is,
-        # not how careful, and tightening it converts near-ties into spurious
-        # uniques. Say so rather than printing "0 alignments below 0% of best AS".
         as_note = (
-            f"{dropped:,} alignments below {lr_score_ratio:.0%} of best AS"
-            if lr_score_ratio > 0
-            else "AS filter off, every reported alignment kept as a real locus"
+            f"{dropped:,} alignments filtered"
+            if (
+                lr_score_ratio > 0
+                or lr_max_de_diff is not None
+                or lr_max_edit_diff is not None
+            )
+            else "alignment score/divergence filter off, every reported alignment kept"
         )
         logging.info(
-            f"{log_prefix}Multiplicity derived by read name (no NH tag): "
+            f"{log_prefix}Multiplicity derived by read name: "
             f"{buffered:,} reads — {n_uniq:,} unique ({pct(n_uniq)}), "
             f"{n_multi:,} multi ({pct(n_multi)}); {as_note}"
         )
+        if not long_read:
+            logging.warning(f"{log_prefix}{DERIVE_MULTIPLICITY_DEPRECATED}")
+        if stats.get("long_read_mode"):
+            logging.info(
+                f"{log_prefix}  Long-read details: "
+                f"junction_snapped={stats.get('lr_junc_snapped', 0):,}, "
+                f"ts_strand={stats.get('lr_ts_strand_used', 0):,} "
+                f"(fallback={stats.get('lr_ts_strand_fallback', 0):,}), "
+                f"fsm_refined={stats.get('lr_fsm_refined', 0):,}, "
+                f"te_filtered={stats.get('lr_te_filtered', 0):,}, "
+                f"supplementary_skipped={stats.get('supplementary_skipped', 0):,}"
+            )
+            n_unann = stats.get("lr_unique_unannotated_loci", 0)
+            if n_unann:
+                logging.info(
+                    f"{log_prefix}  {n_unann:,} unique reads also have equally good "
+                    f"alignments to unannotated loci (e.g. alt-haplotype contigs); "
+                    f"they count at their one annotated locus, with junctions weighted 1/NH"
+                )
+            logging.info(
+                f"{log_prefix}  Junction counts for the priors are weighted 1/NH "
+                f"across surviving alignments (matching short-read 0.3.0)."
+            )
+        else:
+            logging.info(
+                f"{log_prefix}  Junction counts for the priors are per alignment and "
+                f"unweighted here (1/NH needs NH at scan time)"
+            )
         if rescued:
             logging.info(
                 f"{log_prefix}  {rescued:,} multireads ({pct(rescued)}) have every "
@@ -269,6 +451,21 @@ def run_junction_eqc_builder(
             f"{log_prefix}Containment stats: {assigned:,} assigned reads — "
             f"{exon_ref:,} refined ({exon_ref/assigned*100:.1f}%), "
             f"{exon_inc:,} incompatible ({exon_inc/assigned*100:.1f}%)"
+        )
+
+    if stats.get("has_gene_body_qc"):
+        g_spl = stats.get("gene_assigned_spliced", 0)
+        g_unspl = stats.get("gene_assigned_unspliced", 0)
+        g_tot = g_spl + g_unspl
+        g_spl_pct = f"{g_spl / g_tot * 100:.1f}%" if g_tot > 0 else "n/a"
+        nf_is = stats.get("no_feature_intronic_sense", 0)
+        nf_ia = stats.get("no_feature_intronic_antisense", 0)
+        nf_ea = stats.get("no_feature_exonic_antisense", 0)
+        nf_ig = stats.get("no_feature_intergenic", 0)
+        logging.info(
+            f"{log_prefix}Pre-mRNA/gDNA QC: gene_spliced={g_spl_pct} ({g_spl:,}/{g_tot:,}), "
+            f"no_feature intronic_sense={nf_is:,}, intronic_antisense={nf_ia:,}, "
+            f"exonic_antisense={nf_ea:,}, intergenic={nf_ig:,}"
         )
 
     # Fragment length distribution, measured in cDNA space during the same scan.
@@ -308,24 +505,14 @@ def run_junction_eqc_builder(
         junction_counts, junction_map, junction_int_to_string, junction_string_to_int
     )
 
-    # Build initial unique counts as Series
-    initial_unique_counts = pd.Series(
-        0.0, index=np.arange(n_features), dtype=np.float64
-    )
-    for feat_int, count in unique_counts_dict.items():
-        if feat_int < n_features:
-            initial_unique_counts.iloc[feat_int] = count
+    # Initial counts: the same helpers (and loop order) as the pysam builder
+    from majec.eqc_builder import build_initial_counts, build_multimapper_counts
 
-    # Build multimapper data
+    initial_unique_counts = build_initial_counts(unique_counts_dict, n_features)
     multimapper_classes = {frozenset(k): v for k, v in multi_eqc.items()}
-    initial_multimapper_counts = pd.Series(
-        0.0, index=np.arange(n_features), dtype=np.float64
+    initial_multimapper_counts = build_multimapper_counts(
+        multimapper_classes, n_features
     )
-    for feature_set, read_count in multimapper_classes.items():
-        fraction = read_count / len(feature_set)
-        for feat in feature_set:
-            if feat < n_features:
-                initial_multimapper_counts.iloc[feat] += fraction
 
     logging.info(
         f"{log_prefix}EqC builder complete: "

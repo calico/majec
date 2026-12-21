@@ -455,8 +455,13 @@ def process_bam(
         list
     )  # read_name -> [(features, AS)] (when AS on)
 
-    # Junction count accumulator
-    junction_agg_counts = defaultdict(int)
+    # Annotated-junction counts for the priors (since 0.3.0): once per fragment,
+    # weighted 1/NH. A fragment adds 1/NH to every junction in the union of its
+    # mates' junctions, so overlapping mates crossing one junction add 1/NH, not
+    # 2/NH, and a multimapping fragment adds 1 in total over its loci. Single-end
+    # reads and orphan mates are their own fragment. (0.2.0 counted +1 per
+    # alignment record.) Must match the Rust builder.
+    junction_counts = defaultdict(float)
 
     # Stats
     stats = {
@@ -597,12 +602,13 @@ def process_bam(
 
         # Query junction compatibility
         junction_compatible_txs = None
+        rec_juncs = []  # this record's annotated junctions, counted per fragment below
         if splice_junctions:
             junc_sets = []
             for jk in splice_junctions:
                 if jk in junction_unstranded:
                     junc_sets.append(junction_unstranded[jk])
-                    junction_agg_counts[jk] += 1
+                    rec_juncs.append(jk)
             if junc_sets:
                 junction_compatible_txs = set.intersection(*junc_sets)
             else:
@@ -686,7 +692,12 @@ def process_bam(
                     mate_chrom,
                     mate_lo,
                     mate_hi,
+                    mate_juncs,
+                    _mate_nh,
                 ) = mate_buffer.pop(mate_key)
+                rec_juncs = list(
+                    dict.fromkeys(rec_juncs + mate_juncs)
+                )  # union, ordered
                 combined = features & mate_features
                 if combined:
                     features = combined
@@ -710,8 +721,14 @@ def process_bam(
                     chrom,
                     read_lo,
                     read_hi,
+                    rec_juncs,
+                    nh,
                 )
                 continue
+
+        # Junction counts: this read, or this pair's union, once, weighted 1/NH
+        for jk in rec_juncs:
+            junction_counts[jk] += 1.0 / max(nh, 1)
 
         # Route to unique or multi accumulator
         if is_unique:
@@ -789,7 +806,11 @@ def process_bam(
             _chrom,
             _lo,
             _hi_pos,
+            orphan_juncs,
+            orphan_nh,
         ) in mate_buffer.items():
+            for jk in orphan_juncs:
+                junction_counts[jk] += 1.0 / max(orphan_nh, 1)
             features_tuple = tuple(sorted(features))
             if orphan_is_unique:
                 unique_eqc[features_tuple] += 1
@@ -827,9 +848,8 @@ def process_bam(
             f"  {stats['reads_without_nh']:,} primary alignments ({frac:.0%}) carry "
             "no NH tag. Every one was counted as a unique mapper and their secondary "
             "alignments were discarded, so the multimapper EM has nothing to resolve. "
-            "The usual cause is a long-read aligner such as minimap2. Install "
-            "majec_core and pass --derive_multiplicity on to recover multiplicity "
-            "from the read name instead."
+            "The usual cause is a long-read aligner such as minimap2 or pbmm2: run "
+            "long-read BAMs with --long_read, which needs majec_core."
         )
 
     # Compute median read length from sampled reads
@@ -904,7 +924,7 @@ def process_bam(
         dict(unique_counts),
         dict(multi_eqc),
         dict(multi_counts),
-        dict(junction_agg_counts),
+        dict(junction_counts),
         stats,
     )
 
@@ -990,11 +1010,13 @@ def build_initial_counts(unique_counts, n_features):
     Build initial_unique_counts pd.Series from fractional counts dict.
     Index is integer transcript IDs, values are fractional counts.
     """
-    counts = pd.Series(0.0, index=np.arange(n_features), dtype=np.float64)
+    # Fill a numpy array, then wrap it once: a pandas .iloc write per feature
+    # cost seconds on a gene+TE annotation. Same values, same order.
+    counts = np.zeros(n_features, dtype=np.float64)
     for feat_int, count in unique_counts.items():
         if feat_int < n_features:
-            counts.iloc[feat_int] = count
-    return counts
+            counts[feat_int] = count
+    return pd.Series(counts, index=np.arange(n_features))
 
 
 def convert_multi_groups_to_frozenset(multi_eqc):
@@ -1013,13 +1035,15 @@ def build_multimapper_counts(multi_eqc, n_features):
     Build initial_multimapper_counts pd.Series from multi EqC groups.
     multi_eqc keys can be tuples or frozensets.
     """
-    counts = pd.Series(0.0, index=np.arange(n_features), dtype=np.float64)
+    # numpy accumulation in the same loop order as before, so every sum is
+    # bit-identical; only the per-element pandas overhead is gone.
+    counts = np.zeros(n_features, dtype=np.float64)
     for feature_set, read_count in multi_eqc.items():
         fraction = read_count / len(feature_set)
         for feat in feature_set:
             if feat < n_features:
-                counts.iloc[feat] += fraction
-    return counts
+                counts[feat] += fraction
+    return pd.Series(counts, index=np.arange(n_features))
 
 
 # ---------------------------------------------------------------------------
@@ -1080,18 +1104,23 @@ def run_junction_eqc_builder(
         )
 
     # 1. Single-pass BAM scan
-    unique_eqc, unique_counts, multi_eqc, multi_counts, junction_counts, stats = (
-        process_bam(
-            bam_path,
-            exon_index,
-            junction_unstranded,
-            string_to_int,
-            strandedness=strandedness,
-            paired_end=paired_end,
-            min_mapq=min_mapq,
-            use_alignment_scoring=use_alignment_scoring,
-            as_temperature=as_temperature,
-        )
+    (
+        unique_eqc,
+        unique_counts,
+        multi_eqc,
+        multi_counts,
+        junction_counts,
+        stats,
+    ) = process_bam(
+        bam_path,
+        exon_index,
+        junction_unstranded,
+        string_to_int,
+        strandedness=strandedness,
+        paired_end=paired_end,
+        min_mapq=min_mapq,
+        use_alignment_scoring=use_alignment_scoring,
+        as_temperature=as_temperature,
     )
 
     n_features = len(string_to_int)

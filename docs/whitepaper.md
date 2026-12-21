@@ -3,7 +3,7 @@
 **Tian-Yeh Lim and Ari J. Firestone**
 Calico Life Sciences
 
-Technical note accompanying the MAJEC 0.2.0 release, November 2026
+Technical note accompanying the MAJEC 0.2.0 release, November 2026; benchmarks rerun on 0.3.0 (see [Results with 0.3.0](#results-with-030))
 
 ---
 
@@ -25,6 +25,58 @@ We compared the two versions on identical alignments across five benchmarks:
 - **The v1 paper's LongBench metric** moves the other way: 0.2.0's margin over Salmon narrows. This comes entirely from transcripts that the long-read truth detects with fewer than three reads. There, 0.1.5's priors suppress expression more strongly, a deliberate design choice that scores well against that truth. Wherever the truth has three or more reads, 0.2.0 is more accurate in every expression bin.
 
 In our runs, 0.2.0 used 3–7× less CPU time than 0.1.5.
+
+## Results with 0.3.0
+
+> This note describes 0.2.0. We reran every benchmark in sections 4.1–4.7 with 0.3.0, which
+> changes counts in four ways: an empirical per-sample coverage profile replaces parametric
+> `--terminal_relax` as the default for completeness and subset penalties (no `--library_type`
+> needed; `--no_coverage_profile` reverts to the legacy model), junction evidence for the priors
+> is counted once per fragment and weighted 1/NH, runs with and without `--light` give the same
+> counts, and (under `--no_coverage_profile --terminal_relax`) splice competition now applies on
+> transcripts where terminal recovery fires. It also changes TPM in one more way: transcript
+> lengths are no longer one base short per exon (an annotation bug in every release, which
+> 0.3.0 corrects when it loads an existing annotation). The conclusions of sections 4.1–4.6 are
+> unchanged or slightly stronger: Sequins within-gene TVD improves from 0.096 to 0.094 (Mix A/B
+> fold-change error 0.168 vs 0.166 here, Salmon 0.165, RSEM 0.170; gene-level error 0.972 vs
+> 0.969); SG-NEx top-1 accuracy at ≥10 isoforms stays 73.3% (7/7 cell lines above 0.1.5); on
+> LongBench, MAJEC's margin over Salmon widens (−0.018 / 51.9% better vs −0.016 / 51.7% here;
+> median absolute error 0.874 vs 0.877), and
+> removing all priors costs 0.107 (66% of 0.1.5's 0.162; 0.104 and 64% here, with the coverage
+> profile itself worth +0.0027 when ablated via `--no_coverage_profile`); and the genes-only
+> simulation puts 685 ppm of signal on TEs (677 here; 0.1.5: 1,192), with CD81KO TE share
+> (2.88%), exon-overlap share (4.47%) and RSEM concordance ≥300 nt (0.816) unchanged. Section
+> 4.5's length-model comparison, rescored with the corrected annotated lengths, reads the same:
+> annotated length still beats effective length on spread (0.2.0's counts: 13/15 libraries,
+> p = 8.5e-4; 0.3.0's: 12/15, p = 8.5e-4), the fragment-length models remain indistinguishable,
+> and MAJEC's own TPM still beats Salmon's on 14/15 libraries.
+>
+> **Speed and memory.** 0.3.0 leaves the BAM scan as it was and speeds up everything after it,
+> including the coverage-profile priors, which run in Rust in 0.15–0.4 s per sample (0.16 s on the
+> TE benchmark's gene+TE library, where 0.2.0's completeness and subset penalties took about 11 s). On full-depth LongBench (8 libraries, 253,000 transcripts,
+> `--output_confidence`; one exclusive node, ABBA order, two runs of each version), a run took
+> 5.2 minutes instead of 10.0 (1.9× faster), and its peak memory across the whole process tree
+> (shared pages counted once) fell from 22.8 to 11.2 GB (−51%). The BAM scans took about as long
+> as before; the work after the last scan finished (priors, EM, confidence and output) dropped
+> from 5.9 to 1.2 minutes (4.8× faster). On a single SG-NEx library (`--light`, one exclusive
+> node, ABBA), total time fell 30% (165 s instead of 237 s; post-scan work 82 → 17 s, 4.8×
+> faster) and peak RSS fell 20% (2.24 → 1.79 GB). `majec_build_db` needs about a third less
+> memory.
+>
+> **Per-feature changes.** Because the empirical coverage profile adjusts completeness and subset
+> expectations to each library's observed 5′→3′ coverage shape, more individual isoforms move
+> than under a bugfix-only release: per library, 1.7–3.0% of expressed transcripts change by
+> two-fold or more (590–2,320 of 31,000–77,000), and 23–212 genes change their dominant isoform.
+> Reads shift mostly between isoforms of the same gene (29–106 gene totals change by ≥10%).
+> Across every dataset with truth, movers and dominant-isoform flips move toward truth: on the
+> 40M exact simulation, 2,764 movers are closer vs 1,876 further and dominant-isoform flips land
+> on the true dominant 297 vs 67 times (4.4×); on LongBench, 6,192 closer vs 4,271 further and
+> dominant flips 211 vs 101 (2.1×); on SG-NEx directRNA truth, 12,411 closer vs 11,457 further
+> and dominant flips 518 vs 424; on Sequins, only one spike-in transcript moves ≥2-fold across
+> all four libraries. A differential-expression comparison (SG-NEx K562 vs A549, three replicates
+> each) keeps 99.8% of its significant genes (0 reversals, `log2FC r = 0.9999`) and 94.3% of its
+> significant isoforms (1 reversal out of 36,681, `r = 0.9951`); calls that differ sit near the
+> significance cut-off. See the [CHANGELOG](../CHANGELOG.md) for details, and [Long-Read Validation](long_read_validation.md) for the design and evaluation of 0.3.0's new `--long_read` mode.
 
 ---
 
@@ -475,7 +527,7 @@ The full list of changes is in the [changelog](../CHANGELOG.md), and the method 
 
 ## Acknowledgments
 
-The authors acknowledge the use of generative AI (Claude, Anthropic) for assistance with code, analysis and drafting.
+The authors acknowledge the use of generative AI (Claude, Anthropic; Gemini, Google) for assistance with code, analysis and drafting.
 
 ## References
 

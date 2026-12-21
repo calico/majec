@@ -42,6 +42,29 @@ def get_sample_name_from_bam(bam_path):
     return sample_name
 
 
+def featurecounts_command(gtf_path, output_path, bam_path, args):
+    """featureCounts argument list (no shell, so paths need no quoting).
+
+    --countReadPairs counts fragments, the unit majec_run_pipeline uses for
+    paired-end data (featureCounts counts each mate without it; subread >=2.0.2).
+    """
+    cmd = ["featureCounts", "-a", str(gtf_path), "-o", str(output_path)]
+    cmd += [
+        "-s",
+        str(args.strandedness),
+        "-T",
+        "1",
+        "-t",
+        "exon",
+        "-g",
+        "transcript_id",
+    ]
+    if args.paired_end:
+        cmd += ["-p", "--countReadPairs"]
+    cmd += ["-Q", "30", "-O", "--fraction", str(bam_path)]
+    return cmd
+
+
 def run_featurecounts_for_sample(args_tuple):
     """
     Worker function to run featureCounts on a single BAM and return its count Series.
@@ -55,16 +78,8 @@ def run_featurecounts_for_sample(args_tuple):
     output_path = os.path.join(temp_dir, "fc_output.tsv")
 
     try:
-        # --countReadPairs counts fragments, the unit majec_run_pipeline uses for
-        # paired-end data (featureCounts counts each mate without it; subread >=2.0.2).
-        paired_end_flag = "-p --countReadPairs" if args.paired_end else ""
-
-        cmd = (
-            f'featureCounts -a "{gtf_path}" -o "{output_path}" -s {args.strandedness} '
-            f'-T 1 -t exon -g transcript_id {paired_end_flag} -Q 30 -O --fraction "{bam_path}"'
-        )
-
-        subprocess.run(cmd, shell=True, check=True, capture_output=True, text=True)
+        cmd = featurecounts_command(gtf_path, output_path, bam_path, args)
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
 
         # Load the simple count table
         counts_df = pd.read_csv(

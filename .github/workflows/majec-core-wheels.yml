@@ -1,11 +1,13 @@
 # Build and publish prebuilt wheels for majec-core, the compiled (Rust) EqC builder.
 #
-# majec itself is pure Python and installs everywhere. It falls back to the
-# pysam builder when majec-core is absent (same results, ~6x slower BAM scan),
-# so these wheels are the fast path, installed with `pip install "majec[rust]"`.
+# majec itself is pure Python and installs everywhere. Short-read runs fall back
+# to the pysam builder when majec-core is absent (same results, ~6x slower BAM
+# scan); --long_read requires majec-core. The wheels are installed with
+# `pip install "majec[rust]"`.
 #
-# Runs on every push/PR that touches the crate (build + import smoke test) and
-# publishes to PyPI when a tag `majec-core-v<version>` is pushed. Jobs run only
+# Builds the wheels and runs an import smoke test on every branch push or PR
+# that touches the crate or this file, and publishes to PyPI when a tag
+# `majec-core-v<version>` is pushed (tag pushes ignore the path filter). Jobs run only
 # in the public repository (calico/majec); private mirrors have no macOS
 # runners and should not publish. Publishing
 # uses PyPI trusted publishing: configure the project on PyPI to trust this
@@ -16,8 +18,11 @@ name: majec-core wheels
 
 on:
   push:
-    paths: ["rust/majec-core/**", ".github/workflows/majec-core-wheels.yml"]
+    # List branches explicitly: with only a `tags` filter, GitHub runs the
+    # workflow for tag pushes alone and never for branch pushes.
+    branches: ["**"]
     tags: ["majec-core-v*"]
+    paths: ["rust/majec-core/**", ".github/workflows/majec-core-wheels.yml"]
   pull_request:
     paths: ["rust/majec-core/**", ".github/workflows/majec-core-wheels.yml"]
   workflow_dispatch:
@@ -36,24 +41,28 @@ jobs:
           - { os: macos-latest, target: aarch64 }   # Apple Silicon; GitHub retired the macos-14 image
     steps:
       - uses: actions/checkout@v7
+      # One abi3 wheel per platform (pyo3 feature abi3-py311) serves Python 3.11
+      # and every later 3.x; the smoke test installs it on the oldest and the
+      # newest to prove that.
       - uses: actions/setup-python@v7
         with:
           python-version: |
             3.11
-            3.12
-            3.13
+            3.14
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           working-directory: rust/majec-core
           target: ${{ matrix.target }}
-          args: --release --out dist --interpreter 3.11 3.12 3.13
+          args: --release --out dist
           manylinux: auto
-      - name: Import smoke test
+      - name: Import smoke test (Python 3.11 and 3.14, same wheel)
         if: matrix.target == 'x86_64'
         run: |
-          python -m pip install --no-index --find-links rust/majec-core/dist majec-core
-          python -c "import majec_core; print('majec_core imports:', majec_core.__file__)"
+          for py in python3.11 python3.14; do
+            $py -m pip install --no-index --find-links rust/majec-core/dist majec-core
+            $py -c "import sys, majec_core; print(sys.version.split()[0], majec_core.JUNCTION_COUNT_RULE, majec_core.JUNCTION_PRIORS_RULE, majec_core.LONG_READ_RULE, majec_core.majec_core.__file__)"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}

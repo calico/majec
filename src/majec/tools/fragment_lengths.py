@@ -3,10 +3,12 @@
 """
 Estimate cDNA fragment-length statistics (mean, SD) from BAM files.
 
-Since 0.2.0 the pipeline measures the fragment-length distribution itself during
-the EqC builder's BAM scan, in transcript coordinates, and --frag_stats_dir only
-overrides that. This tool is kept for reproducing runs made with earlier
-versions.
+DEPRECATED (removed in 0.4.0, with majec_run_pipeline --frag_stats_dir). Since
+0.2.0 the pipeline measures the fragment-length distribution itself during the
+EqC builder's BAM scan, in transcript coordinates, which is better than this
+tool's genomic TLEN for spliced libraries. Single-end data has nothing to
+measure (use --mean_fragment_length), and pre-0.2.0 TPM cannot be reproduced in
+0.2.x anyway (counts and the effective-length model both changed).
 
 It samples properly paired, unspliced alignments from a genome BAM and uses
 their template length (TLEN), restricted to [min_len, max_len]. Pairs whose
@@ -15,17 +17,25 @@ libraries its estimates can differ from transcript-coordinate measurements
 (see docs/algorithm_details.md, "Effective length and TPM").
 """
 
-import subprocess
-import os
 import logging
 import json
+import math
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import argparse
 from pathlib import Path
 import fileinput
 
+import pysam
+
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+
+DEPRECATION = (
+    "majec_calc_frag_len is deprecated and will be removed in 0.4.0. "
+    "majec_run_pipeline measures the fragment-length distribution during its BAM "
+    "scan (paired-end data); for single-end data use --mean_fragment_length."
 )
 
 
@@ -36,75 +46,77 @@ def get_cDNA_fragment_stats(
     min_len: int,
     max_len: int,
     burn_in_fraction: float = 0.1,
-):  # New parameter
+):
     """
     Calculates the mean and standard deviation of the cDNA fragment length on intra-exonic read pairs from a BAM file.
+
+    Reads the BAM with pysam in file order. A record counts when it is properly
+    paired (flag 0x2), its CIGAR has no N (unspliced) and min_len < TLEN <
+    max_len; only the leftmost mate has a positive TLEN, so each pair counts
+    once. The first burn_in_fraction x num_pairs_to_sample qualifying pairs are
+    skipped (sorted BAMs start in one region), and the next num_pairs_to_sample
+    are used. (Until 0.3.0 this was a samtools | awk shell pipeline; the filters
+    are the same, and the statistics are no longer rounded to 6 digits.)
 
     Returns:
         A tuple of (output_path, success_boolean, error_message_or_None).
     """
-
     output_path = output_dir / f"{bam_path.stem}_cDNA_frag_stats.json"
-
     num_to_skip = int(num_pairs_to_sample * burn_in_fraction)
-    correct_path = os.environ["PATH"]
-    cmd = (
-        f"export PATH='{correct_path}' && "
-        f'samtools view -f 2 "{bam_path}" | '
-        f"awk 'BEGIN{{OFS=\"\\t\"}} $6 !~ /N/ && $9 > {min_len} && $9 < {max_len} {{print $9}}' | "
-        f"tail -n +{num_to_skip + 1} | "
-        f"head -n {num_pairs_to_sample} | "
-        f'awk \'{{sum+=$1; sumsq+=$1^2}} END {{if (NR>0) {{mean=sum/NR; stdev=sqrt(sumsq/NR - mean^2 + 1e-9); print mean, stdev}} else {{print "NA", "NA"}}}}\''
-    )
 
+    lengths = []
+    qualifying = 0
     try:
-        # Execute the command pipeline
-        result = subprocess.check_output(
-            cmd,
-            shell=True,
-            text=True,
-            stderr=subprocess.PIPE,
-            executable="/bin/bash",
-            env=os.environ.copy(),
+        with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+            for read in bam.fetch(until_eof=True):
+                if not read.flag & 0x2:
+                    continue
+                if "N" in (read.cigarstring or ""):
+                    continue
+                tlen = read.template_length
+                if not (min_len < tlen < max_len):
+                    continue
+                qualifying += 1
+                if qualifying <= num_to_skip:
+                    continue
+                lengths.append(tlen)
+                if len(lengths) >= num_pairs_to_sample:
+                    break
+    except (OSError, ValueError) as e:
+        error_message = f"Error reading {bam_path.name}: {e}"
+        logging.error(error_message)
+        return output_path, False, error_message
+
+    if not lengths:
+        logging.warning(
+            f"No valid intra-exonic pairs found for {bam_path.name} within the range [{min_len}, {max_len}]. Cannot calculate stats."
+        )
+        return (
+            output_path,
+            False,
+            f"No valid pairs found in range [{min_len}, {max_len}]",
         )
 
-        # Parse the output line (e.g., "253.40 114.30")
-        mean_str, sd_str = result.strip().split()
+    n = len(lengths)
+    mean = sum(lengths) / n
+    # population SD, with the same 1e-9 guard as the original awk
+    std_dev = math.sqrt(sum(x * x for x in lengths) / n - mean**2 + 1e-9)
 
-        if mean_str == "NA":
-            logging.warning(
-                f"No valid intra-exonic pairs found for {bam_path.name} within the range [{min_len}, {max_len}]. Cannot calculate stats."
-            )
-            return (
-                output_path,
-                False,
-                f"No valid pairs found in range [{min_len}, {max_len}]",
-            )
+    stats = {
+        "sample_name": bam_path.stem,
+        "bam_path": str(bam_path),
+        "pairs_in_reservoir": num_pairs_to_sample,
+        "min_length_filter": min_len,
+        "max_length_filter": max_len,
+        "mean": mean,
+        "std_dev": std_dev,
+    }
 
-        stats = {
-            "sample_name": bam_path.stem,
-            "bam_path": str(bam_path),
-            "pairs_in_reservoir": num_pairs_to_sample,
-            "min_length_filter": min_len,
-            "max_length_filter": max_len,
-            "mean": float(mean_str),
-            "std_dev": float(sd_str),
-        }
+    # Write to a structured JSON file for easy parsing later
+    with open(output_path, "w") as f:
+        json.dump(stats, f, indent=2)
 
-        # Write to a structured JSON file for easy parsing later
-        with open(output_path, "w") as f:
-            json.dump(stats, f, indent=2)
-
-        return output_path, True, None
-
-    except subprocess.CalledProcessError as e:
-        error_message = f"Error processing {bam_path.name}:\n  Return Code: {e.returncode}\n  Command: {cmd}\n  Stderr: {e.stderr.strip()}"
-        logging.error(error_message)
-        return output_path, False, error_message
-    except (ValueError, IndexError) as e:
-        error_message = f"Error parsing samtools/awk output for {bam_path.name}: {e}. Raw output: '{result.strip()}'"
-        logging.error(error_message)
-        return output_path, False, error_message
+    return output_path, True, None
 
 
 def process_bam_list(
@@ -192,7 +204,10 @@ def main():
     )
 
     parser = argparse.ArgumentParser(
-        description="Calculates cDNA fragment length stats from BAM files by sampling intra-exonic reads."
+        description="DEPRECATED (removed in 0.4.0): majec_run_pipeline measures "
+        "fragment lengths during its BAM scan; use --mean_fragment_length for "
+        "single-end data. Calculates cDNA fragment length stats from BAM files by "
+        "sampling intra-exonic reads."
     )
     parser.add_argument(
         "bam_list",
@@ -240,14 +255,7 @@ def main():
     )
 
     args = parser.parse_args()
-    result = subprocess.run(
-        "which samtools",
-        shell=True,
-        capture_output=True,
-        text=True,
-        executable="/bin/bash",
-    )
-    logging.info(f"{result.stdout}")
+    logging.warning(DEPRECATION)
     process_bam_list(
         args.bam_list,
         args.output_dir,

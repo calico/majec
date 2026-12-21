@@ -55,6 +55,10 @@ class PipelineCache:
             "use_junctions": True,
             # EqC method — distinguishes junction-aware EqC caches from old featureCounts caches
             "eqc_method": "junction_eqc",
+            # What 'junction_metrics' holds. 0.2.0 caches stored per-record,
+            # unweighted counts under the same key and lack this factor, so they
+            # miss and are rebuilt rather than being read as 0.3.0 counts.
+            "junction_counts": "fragment_1/NH",
             # AS-weighted scoring (changes EqC counts for multimappers)
             "use_alignment_scoring": getattr(args, "use_alignment_scoring", False),
             "as_temperature": (
@@ -64,15 +68,41 @@ class PipelineCache:
             ),
         }
 
-        # Long-read multiplicity options change which alignments enter the EqCs.
+        # Long-read options change which alignments/candidates enter the EqCs.
         # They join the key only when set away from their defaults, so caches
         # built with the defaults (every short-read run) keep their existing keys.
+        long_read = bool(getattr(args, "long_read", False))
         lr_options = {
             "derive_multiplicity": getattr(args, "derive_multiplicity", "auto"),
             "lr_score_ratio": getattr(args, "lr_score_ratio", 0.0) or 0.0,
             "lr_min_mapq": getattr(args, "lr_min_mapq", None),
         }
-        if lr_options != {
+        if long_read:
+            key_factors.update(
+                {
+                    "long_read": True,
+                    "long_read_rule": "lr_v2",
+                    "lr_score_ratio": lr_options["lr_score_ratio"],
+                    "lr_min_mapq": lr_options["lr_min_mapq"],
+                    "lr_junc_slop": int(getattr(args, "lr_junc_slop", 5)),
+                    "lr_term_slop": int(getattr(args, "lr_term_slop", 50)),
+                    "lr_indel_merge": int(getattr(args, "lr_indel_merge", 20)),
+                    "lr_use_ts_strand": not bool(
+                        getattr(args, "no_lr_ts_strand", False)
+                    ),
+                    "lr_fsm_prefer": bool(getattr(args, "lr_fsm_prefer", False)),
+                    "lr_max_de_diff": getattr(args, "lr_max_de_diff", None),
+                    "lr_te_min_frac": float(
+                        0.25
+                        if getattr(args, "lr_te_min_frac", None) is None
+                        else getattr(args, "lr_te_min_frac")
+                    ),
+                }
+            )
+            _raw_edit = getattr(args, "lr_max_edit_diff", 3.0)
+            if _raw_edit is not None and float(_raw_edit) >= 0.0:
+                key_factors["lr_max_edit_diff"] = float(_raw_edit)
+        elif lr_options != {
             "derive_multiplicity": "auto",
             "lr_score_ratio": 0.0,
             "lr_min_mapq": None,
@@ -81,14 +111,18 @@ class PipelineCache:
 
         # Create hash
         key_string = json.dumps(key_factors, sort_keys=True)
-        return hashlib.md5(key_string.encode()).hexdigest(), key_factors
+        # cache-key fingerprint, not security
+        return (
+            hashlib.md5(key_string.encode(), usedforsecurity=False).hexdigest(),
+            key_factors,
+        )
 
     def _file_checksum(self, filepath, chunk_size=65536):
         """Calculate MD5 checksum of a file."""
         if not filepath or not os.path.exists(filepath):
             return None
 
-        hasher = hashlib.md5()
+        hasher = hashlib.md5(usedforsecurity=False)  # a file fingerprint, not security
         with open(filepath, "rb") as f:
             # Only hash first and last chunks for large files
             f.seek(0)

@@ -12,16 +12,16 @@ import zipfile
 import io
 import json
 import subprocess
+import importlib.util
 
+# kaleido renders SVG/PDF (--save_svg, --save_pdf); main() warns if it is asked for
+# and missing, rather than on every import.
 try:
     import kaleido
 
     STATIC_EXPORT_AVAILABLE = True
 except ImportError:
     STATIC_EXPORT_AVAILABLE = False
-    print(
-        "Warning: Install kaleido for SVG/PDF export capability. pip install kaleido or conda install python-kaleido"
-    )
 
 
 # pypdf (the maintained successor of PyPDF2) joins the per-sample PDF pages of
@@ -37,6 +37,55 @@ except ImportError:
 # ==============================================================================
 # 1. DATA ACCESS & PROCESSING LAYER
 # ==============================================================================
+
+
+_PRIOR_COLUMNS = (
+    "initial_count",
+    "final_count",
+    "original_subset_penalty",
+    "adjusted_subset_penalty",
+    "completeness_penalty",
+    "tsl_penalty",
+    "n_observed_junctions",
+    "n_expected_junctions",
+)
+_PENALTY_FACTORS = {
+    "original_subset_penalty",
+    "adjusted_subset_penalty",
+    "completeness_penalty",
+    "tsl_penalty",
+}
+
+
+def _prior_select_sql(db_conn):
+    """SELECT list for the priors columns this database has. A run without
+    --use_subset_penalty (or without completeness/TSL) has no such columns: its
+    factor is 1.0 wherever the transcript has a priors row, NULL elsewhere."""
+    present = {r[1] for r in db_conn.execute("PRAGMA table_info(priors)")}
+    parts = []
+    for col in _PRIOR_COLUMNS:
+        if col in present:
+            parts.append(f"p.{col}")
+        elif col in _PENALTY_FACTORS:
+            parts.append(
+                f"CASE WHEN p.transcript_id_int IS NULL THEN NULL ELSE 1.0 END AS {col}"
+            )
+        else:
+            parts.append(f"NULL AS {col}")
+    return ",\n            ".join(parts)
+
+
+def _require_table(con, table, why):
+    """Stop with a clear message if a table the reports need is missing or empty."""
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    if not exists or con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None:
+        print(
+            f"ERROR: this database has no {'rows in ' if exists else ''}{table} table. {why}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def fetch_gene_data_raw(db_conn, gene_id_or_transcript_id, sample_ids):
@@ -108,14 +157,7 @@ def fetch_gene_data_raw(db_conn, gene_id_or_transcript_id, sample_ids):
             -- is not present in the fct or priors tables for a given sample.
             fct.tpm,
             fct.count,
-            p.initial_count,
-            p.final_count,
-            p.original_subset_penalty,
-            p.adjusted_subset_penalty,
-            p.completeness_penalty,
-            p.tsl_penalty,
-            p.n_observed_junctions,
-            p.n_expected_junctions
+            {{prior_select}}
         FROM
             -- START with the source of truth: all transcripts for our gene
             (SELECT transcript_id_int FROM transcript_annotations WHERE transcript_id_int IN {transcript_ids_sql}) AS ta
@@ -130,6 +172,9 @@ def fetch_gene_data_raw(db_conn, gene_id_or_transcript_id, sample_ids):
         LEFT JOIN
             priors AS p ON ta.transcript_id_int = p.transcript_id_int AND sm.sample_id_int = p.sample_id_int;
     """
+    query_transcripts = query_transcripts.replace(
+        "{prior_select}", _prior_select_sql(db_conn)
+    )
     df_transcripts_long = pd.read_sql_query(query_transcripts, db_conn)
 
     # --- Step 4: Fetch junction data (long format) ---
@@ -1085,7 +1130,9 @@ def create_junction_arc_plot_aggregated(agged_dfs, raw_data, gene_id, track_spac
         xaxis=dict(
             tickmode="array",
             tickvals=list(coord_map.values()),
-            ticktext=[f"{c/1e6:.2f}M" for c in sorted_coords],
+            ticktext=[f"{c:,}" for c in sorted_coords],
+            tickangle=-45,
+            tickfont=dict(size=9),
             title="Genomic Position",
         ),
         yaxis=dict(
@@ -1106,7 +1153,9 @@ def create_junction_arc_plot_aggregated(agged_dfs, raw_data, gene_id, track_spac
         xaxis=dict(
             tickmode="array",
             tickvals=list(coord_map.values()),
-            ticktext=[f"{c/1e6:.2f}M" for c in sorted_coords],
+            ticktext=[f"{c:,}" for c in sorted_coords],
+            tickangle=-45,
+            tickfont=dict(size=9),
             title="Genomic Position",
             gridcolor="lightgrey",  # Make grid lines lighter
         ),
@@ -3398,7 +3447,7 @@ def main():
     parser.add_argument(
         "--export_excel",
         action="store_true",
-        help="Export data to Excel format (requires openpyxl or xlsxwriter)",
+        help="Export data to Excel format (requires xlsxwriter, in the viz extra)",
     )
     parser.add_argument(
         "--include_related_genes",
@@ -3428,6 +3477,16 @@ def main():
     args = parser.parse_args()
     args = normalize_args_paths(args)
 
+    if (args.save_svg or args.save_pdf) and not STATIC_EXPORT_AVAILABLE:
+        print(
+            "WARNING: --save_svg/--save_pdf need kaleido (in the viz extra: pip install "
+            "'majec[viz]'); SVG and PDF files will be skipped."
+        )
+    if args.export_excel and importlib.util.find_spec("xlsxwriter") is None:
+        print(
+            "WARNING: --export_excel needs xlsxwriter (in the viz extra: pip install "
+            "'majec[viz]'); the spreadsheet will be skipped."
+        )
     if args.save_pdf and not HAVE_PYPDF:
         print(
             "WARNING: --save_pdf needs pypdf (in the viz extra: pip install 'majec[viz]') "
@@ -3437,6 +3496,18 @@ def main():
 
     # 1. Connect to DB
     con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    _require_table(
+        con,
+        "priors",
+        "The reports need the prior-adjustment tables, which majec_run_pipeline "
+        "writes with --output_confidence. Requantify with that flag and rebuild "
+        "the database.",
+    )
+    _require_table(
+        con,
+        "sample_normalization",
+        "Run majec_add_norm_factors --db <database> first.",
+    )
 
     # 2. Parse User-Defined Groups to get lists of sample IDs
     print("--- Defining Comparison Groups ---")

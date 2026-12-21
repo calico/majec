@@ -97,6 +97,15 @@ def calculate_median_of_ratios(db_path):
         con.commit()
         print("SUCCESS: Normalization factors have been saved to the database.")
 
+        # Refresh the self-description now that sample_normalization exists
+        # (databases built before 0.3.0 have no table_descriptions to refresh).
+        if cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='table_descriptions'"
+        ).fetchone():
+            from majec.database import write_table_descriptions
+
+            write_table_descriptions(con)
+
     except Exception as e:
         print(f"FATAL ERROR: {e}", file=sys.stderr)
     finally:

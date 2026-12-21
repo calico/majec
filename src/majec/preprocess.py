@@ -30,7 +30,7 @@ def setup_logging():
 
 def calculate_gtf_checksum(gtf_path):
     """Calculate MD5 checksum of GTF file."""
-    hash_md5 = hashlib.md5()
+    hash_md5 = hashlib.md5(usedforsecurity=False)  # a file fingerprint, not security
     with open(gtf_path, "rb") as f:
         for chunk in iter(lambda: f.read(4096), b""):
             hash_md5.update(chunk)
@@ -148,9 +148,11 @@ def parse_complete_gtf(gtf_path, feature_type="gene"):
     # Sort exons for each transcript
     for tid, info in transcript_info.items():
         info["exons"] = sorted(info["exons"])
-        # Calculate mature mRNA length (sum of exon lengths)
+        # Mature mRNA length: sum of exon lengths, exons 1-based inclusive (GTF)
         if info["exons"]:
-            info["transcript_length"] = sum(end - start for start, end in info["exons"])
+            info["transcript_length"] = sum(
+                end - start + 1 for start, end in info["exons"]
+            )
         else:
             info["transcript_length"] = 0
 
@@ -863,6 +865,15 @@ def build_comprehensive_annotation(gene_gtf, te_gtf, output_prefix):
         junction_map_int, junction_int_to_string
     )
 
+    te_context_codes = None
+    if te_map is not None:
+        from majec.sample_qc import classify_te_genomic_context
+
+        logging.info("Classifying TE genomic contexts (exonic/intronic/intergenic)...")
+        te_context_codes = classify_te_genomic_context(
+            transcript_info_int, len(int_to_string), exon_index=exon_index
+        )
+
     # Build complete annotation object
     annotation_data = {
         # Core mappings
@@ -899,6 +910,7 @@ def build_comprehensive_annotation(gene_gtf, te_gtf, output_prefix):
         # EqC builder data (precomputed for runtime)
         "exon_index": exon_index,
         "junction_unstranded": junction_unstranded,
+        "te_context_codes": te_context_codes,
         # Metadata
         "metadata": {
             "gene_gtf": os.path.abspath(gene_gtf),
@@ -915,6 +927,8 @@ def build_comprehensive_annotation(gene_gtf, te_gtf, output_prefix):
             ),
             "tsl_distribution": dict(tsl_distribution),
             "has_tsl_data": any(tsl != "NA" for tsl in tsl_distribution.keys()),
+            # Lengths are end - start + 1 per exon; loaders correct older files.
+            "transcript_length_inclusive": True,
         },
     }
 

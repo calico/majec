@@ -32,9 +32,12 @@ impl TranscriptJunctionMetrics {
 
     fn to_pydict<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> {
         let d = PyDict::new(py);
-        d.set_item("junction_read_count", self.junction_read_count).unwrap();
-        d.set_item("unique_junction_reads", self.unique_junction_reads).unwrap();
-        d.set_item("shared_junction_reads", self.shared_junction_reads).unwrap();
+        d.set_item("junction_read_count", self.junction_read_count)
+            .unwrap();
+        d.set_item("unique_junction_reads", self.unique_junction_reads)
+            .unwrap();
+        d.set_item("shared_junction_reads", self.shared_junction_reads)
+            .unwrap();
 
         let obs = PyDict::new(py);
         for (&junc_int, &count) in &self.observed_junctions {
@@ -42,8 +45,10 @@ impl TranscriptJunctionMetrics {
         }
         d.set_item("observed_junctions", obs).unwrap();
 
-        d.set_item("n_unique_junctions", self.n_unique_junctions).unwrap();
-        d.set_item("n_shared_junctions", self.n_shared_junctions).unwrap();
+        d.set_item("n_unique_junctions", self.n_unique_junctions)
+            .unwrap();
+        d.set_item("n_shared_junctions", self.n_shared_junctions)
+            .unwrap();
         d
     }
 }
@@ -97,7 +102,9 @@ pub fn build_junction_metrics(
                     });
 
                     for &transcript in &transcripts {
-                        let m = metrics.entry(transcript).or_insert_with(TranscriptJunctionMetrics::new);
+                        let m = metrics
+                            .entry(transcript)
+                            .or_insert_with(TranscriptJunctionMetrics::new);
                         m.junction_read_count += count;
 
                         if n_transcripts == 1 {
