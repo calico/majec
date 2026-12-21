@@ -133,10 +133,43 @@ def test_count_vectors_match(results, scoring, field):
     )
 
 
+def _assert_metrics_match(r, p):
+    assert set(r) == set(p), "transcripts with junction metrics differ"
+    for tx in r:
+        a, b = r[tx], p[tx]
+        assert set(a) == set(b)
+        for field in a:
+            if field == "observed_junctions":
+                assert set(a[field]) == set(b[field]), tx
+                for jid in a[field]:
+                    assert a[field][jid] == pytest.approx(b[field][jid], rel=1e-9)
+            else:
+                assert a[field] == pytest.approx(b[field], rel=1e-9), (tx, field)
+
+
 @SCORING
-def test_junction_metrics_identical(results, scoring):
+def test_junction_metrics_match(results, scoring):
+    """Junction counts agree between builders. Approximate, not exact: they are
+    sums of 1/NH, and the two builders may add them in different orders."""
     rust, py = results[scoring]
-    assert rust["junction_metrics"] == py["junction_metrics"]
+    _assert_metrics_match(rust["junction_metrics"], py["junction_metrics"])
+
+
+def _per_junction(metrics):
+    """junction_id -> count. Each transcript carrying a junction repeats its count."""
+    out = {}
+    for m in metrics.values():
+        out.update(m["observed_junctions"])
+    return out
+
+
+def test_junction_counts_are_weighted_1_over_nh(results):
+    """The pseudogenes put spliced reads at two loci (NH = 2), so some junction
+    counts must carry a half: otherwise the fixture no longer tests the weighting."""
+    _, py = results[False]
+    counts = _per_junction(py["junction_metrics"])
+    assert counts
+    assert any(abs(c - round(c)) > 1e-9 for c in counts.values())
 
 
 @SCORING
@@ -301,3 +334,45 @@ def test_single_end_still_refines_on_junctions(se_results):
     assert stats["spliced_reads"] > 0
     assert stats["junction_refined"] > 0
     assert stats["exon_refined"] > 0
+
+
+@se_only
+def test_no_nh_mode_warns_that_it_is_deprecated(caplog):
+    """The short-read scanner's no-NH mode is deprecated (removed in 0.4.0).
+
+    This fixture carries no NH tags, so auto switches the mode on, like forcing
+    it. Forced off it never runs, and --long_read has its own scanner; neither
+    may warn.
+    """
+    from majec.eqc_builder_rust import (
+        DERIVE_MULTIPLICITY_DEPRECATED,
+        run_junction_eqc_builder as rust_impl,
+    )
+
+    with gzip.open(SE_ANNOTATION, "rb") as f:
+        ann = pickle.load(f)
+
+    def warned(**overrides):
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            rust_impl(
+                str(SE_BAM),
+                ann["exon_index"],
+                ann["junction_unstranded"],
+                ann["string_to_int"],
+                ann["junction_map"],
+                ann["junction_int_to_string"],
+                ann["junction_string_to_int"],
+                sample_name="derive",
+                strandedness=0,
+                paired_end=False,
+                min_mapq=30,
+                **overrides,
+            )
+        return DERIVE_MULTIPLICITY_DEPRECATED in caplog.text
+
+    assert "removed in 0.4.0" in DERIVE_MULTIPLICITY_DEPRECATED
+    assert warned(derive_multiplicity=None)
+    assert warned(derive_multiplicity=True)
+    assert not warned(derive_multiplicity=False)
+    assert not warned(long_read=True)

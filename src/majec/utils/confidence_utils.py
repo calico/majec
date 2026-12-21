@@ -1,3 +1,4 @@
+import math
 import pandas as pd
 from collections import defaultdict
 import time
@@ -19,44 +20,82 @@ def decode_transcript_ids(data, int_to_string, copy=True):
     Returns:
         Data structure with string IDs
     """
+    if not int_to_string:
+        if copy and isinstance(data, (pd.DataFrame, pd.Series)):
+            return data.copy()
+        return data
+
+    n_map = len(int_to_string)
+
     if isinstance(data, pd.DataFrame):
         df = data.copy() if copy else data
-        if df.index.dtype in ["int64", "int32"]:  # Integer index
-            df.index = df.index.map(
-                lambda x: int_to_string[x] if 0 <= x < len(int_to_string) else "UNKNOWN"
-            )
+        if df.index.dtype in ["int64", "int32"]:
+            idx = df.index
+            idx_name = idx.name
+            if len(idx) == n_map and (
+                (isinstance(idx, pd.RangeIndex) and idx.start == 0 and idx.step == 1)
+                or (
+                    n_map > 0
+                    and idx[0] == 0
+                    and idx[-1] == n_map - 1
+                    and np.array_equal(idx.to_numpy(), np.arange(n_map))
+                )
+            ):
+                df.index = pd.Index(int_to_string, name=idx_name)
+            else:
+                df.index = pd.Index(
+                    [
+                        int_to_string[x] if 0 <= x < n_map else "UNKNOWN"
+                        for x in idx.tolist()
+                    ],
+                    name=idx_name,
+                )
         return df
 
     elif isinstance(data, pd.Series):
         s = data.copy() if copy else data
-        if s.index.dtype in ["int64", "int32"]:  # Integer index
-            s.index = s.index.map(
-                lambda x: int_to_string[x] if 0 <= x < len(int_to_string) else "UNKNOWN"
-            )
+        if s.index.dtype in ["int64", "int32"]:
+            idx = s.index
+            idx_name = idx.name
+            if len(idx) == n_map and (
+                (isinstance(idx, pd.RangeIndex) and idx.start == 0 and idx.step == 1)
+                or (
+                    n_map > 0
+                    and idx[0] == 0
+                    and idx[-1] == n_map - 1
+                    and np.array_equal(idx.to_numpy(), np.arange(n_map))
+                )
+            ):
+                s.index = pd.Index(int_to_string, name=idx_name)
+            else:
+                s.index = pd.Index(
+                    [
+                        int_to_string[x] if 0 <= x < n_map else "UNKNOWN"
+                        for x in idx.tolist()
+                    ],
+                    name=idx_name,
+                )
         s.name = data.name
         return s
 
     elif isinstance(data, dict):
-        # Check what type of keys we have
         first_key = next(iter(data.keys())) if data else None
 
         if first_key and isinstance(first_key, tuple):
-            # Dict with tuple keys (equivalence classes)
             decoded = {}
             for feature_tuple, value in data.items():
                 decoded_tuple = tuple(
-                    int_to_string[f] if 0 <= f < len(int_to_string) else "UNKNOWN"
+                    int_to_string[f] if 0 <= f < n_map else "UNKNOWN"
                     for f in feature_tuple
                 )
                 decoded[decoded_tuple] = value
             return decoded
 
         elif first_key and isinstance(first_key, frozenset):
-            # NEW: Dict with frozenset keys (multimapper classes)
             decoded = {}
             for feature_set, value in data.items():
                 decoded_set = frozenset(
-                    int_to_string[f] if 0 <= f < len(int_to_string) else f"UNKNOWN_{f}"
+                    int_to_string[f] if 0 <= f < n_map else f"UNKNOWN_{f}"
                     for f in feature_set
                 )
                 decoded[decoded_set] = value
@@ -78,57 +117,43 @@ def decode_dataframe_columns(df, int_to_string_map, columns_to_decode):
         return df
 
     df_copy = df.copy()
+    n_map = len(int_to_string_map)
+    isnan = math.isnan
 
     def _decoder(item):
         """Helper function to decode various data structures."""
-        # Check for non-data values first
-        if item is None or (isinstance(item, float) and np.isnan(item)):
+        if item is None:
             return item
-
-        if isinstance(item, float) and item.is_integer():
-            item = int(item)
+        if isinstance(item, float):
+            if isnan(item):
+                return item
+            if item.is_integer():
+                item = int(item)
+            else:
+                return item
 
         if isinstance(item, (int, np.integer)):
-            if 0 <= item < len(int_to_string_map):
-                return int_to_string_map[item]
-            else:
-                return f"UNKNOWN_ID_{item}"
+            return (
+                int_to_string_map[item] if 0 <= item < n_map else f"UNKNOWN_ID_{item}"
+            )
 
         if isinstance(item, (list, tuple, set, frozenset)):
             return type(item)(
-                (
-                    int_to_string_map[i]
-                    if 0 <= i < len(int_to_string_map)
-                    else f"UNKNOWN_ID_{i}"
-                )
+                (int_to_string_map[i] if 0 <= i < n_map else f"UNKNOWN_ID_{i}")
                 for i in item
             )
 
-        elif isinstance(item, dict):
-            # The map is a list, so we use bracket indexing with a safety check
+        if isinstance(item, dict):
             return {
-                (
-                    int_to_string_map[k]
-                    if 0 <= k < len(int_to_string_map)
-                    else f"UNKNOWN_ID_{k}"
-                ): v
+                (int_to_string_map[k] if 0 <= k < n_map else f"UNKNOWN_ID_{k}"): v
                 for k, v in item.items()
             }
-        elif isinstance(item, (int, np.integer)):
-            # The map is a list, so we use bracket indexing with a safety check
-            if 0 <= item < len(int_to_string_map):
-                return int_to_string_map[item]
-            else:
-                return f"UNKNOWN_ID_{item}"
 
-        else:
-            # Return other types (like strings, floats) as is
-            return item
+        return item
 
     for col in columns_to_decode:
         if col in df_copy.columns:
-            # Use .apply() to run our decoder on every element in the column
-            df_copy[col] = df_copy[col].apply(_decoder)
+            df_copy[col] = [_decoder(x) for x in df_copy[col].tolist()]
 
     return df_copy
 
@@ -210,9 +235,12 @@ def generate_isoform_discrimination_report(
                     detailed_data.append(pair_data)
 
         if detailed_data:
-            # 1. Decode transcript IDs as before
-            detailed_df = decode_transcript_ids(
-                pd.DataFrame(detailed_data), int_to_string
+            # 1. Decode the transcript columns (decode_transcript_ids converts only
+            # the index, which here is just the row number)
+            detailed_df = decode_dataframe_columns(
+                pd.DataFrame(detailed_data),
+                int_to_string,
+                ["transcript1", "transcript2"],
             )
 
             # 2. Decode the junction sets using the newly passed map
@@ -296,6 +324,31 @@ def analyze_gene_isoform_discrimination(gene_id, transcript_list, junction_metri
     return report
 
 
+class _IdentityLookup:
+    """feature -> position for a count vector indexed 0..n-1 (the identity),
+    without building an n-entry dict (about 5M on a gene+TE annotation)."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def get(self, key, default=None):
+        return key if 0 <= key < self.n else default
+
+    def __getitem__(self, key):
+        if 0 <= key < self.n:
+            return key
+        raise KeyError(key)
+
+
+def _position_lookup(index_values):
+    """Map index label -> position: the identity for MAJEC's 0..n-1 vectors,
+    a dict for any other index."""
+    n = len(index_values)
+    if n and np.array_equal(index_values, np.arange(n)):
+        return _IdentityLookup(n)
+    return {idx: i for i, idx in enumerate(index_values)}
+
+
 def track_assignment_entropy_vectorized(
     unique_groups, multi_groups, current_priors, min_expression=1.0, sample_name=None
 ):
@@ -304,15 +357,16 @@ def track_assignment_entropy_vectorized(
     More efficient for within-sample processing.
     """
     start_time = time.time()
-    sample_name = current_priors.name if hasattr(current_priors, "name") else "unknown"
+    if sample_name is None:
+        sample_name = (
+            current_priors.name if hasattr(current_priors, "name") else "unknown"
+        )
 
     # Pre-filter by expression level
     expressed_mask = current_priors >= min_expression
     expressed_transcripts = set(current_priors[expressed_mask].index)
     total_transcripts = len(current_priors)
     tracked_transcripts = len(expressed_transcripts)
-    transcript_unique_reads = defaultdict(float)
-    transcript_shared_reads = defaultdict(float)
 
     logging.info(
         f"[{sample_name}] Tracking entropy for {tracked_transcripts:,}/{total_transcripts:,} "
@@ -325,7 +379,7 @@ def track_assignment_entropy_vectorized(
     # Convert priors to numpy array for faster access
     priors_array = current_priors.values
     priors_index = current_priors.index.values
-    priors_lookup = {idx: i for i, idx in enumerate(priors_index)}
+    priors_lookup = _position_lookup(priors_index)
 
     # Process unique mapper groups
     for feature_tuple, read_count in unique_groups.items():
@@ -333,7 +387,6 @@ def track_assignment_entropy_vectorized(
             transcript = feature_tuple[0]
             if transcript in expressed_transcripts:
                 transcript_assignments[transcript]["unique_singleton"] += read_count
-                transcript_unique_reads[transcript] += read_count
         else:
             # Vectorized weight calculation
             features = np.array(feature_tuple)
@@ -361,14 +414,12 @@ def track_assignment_entropy_vectorized(
                         ):
                             if is_expr:
                                 transcript_assignments[feat][class_id] += contrib
-                                transcript_shared_reads[feat] += read_count
 
     # Process multi-mapper groups
     for feature_set, read_count in multi_groups.items():
         if len(feature_set) == 1:
             transcript_id = next(iter(feature_set))
             transcript_assignments[transcript_id]["unique_multimapper"] += read_count
-            transcript_shared_reads[feat] += read_count
         else:
             # Similar vectorized processing
             features = np.array(list(feature_set))
@@ -395,7 +446,6 @@ def track_assignment_entropy_vectorized(
                         ):
                             if is_expr:
                                 transcript_assignments[feat][class_id] += contrib
-                                transcript_shared_reads[feat] += read_count
 
     elapsed = time.time() - start_time
     logging.info(
@@ -463,6 +513,248 @@ def calculate_confidence_metrics(
     return confidence_metrics
 
 
+def calculate_entropy_confidence_streaming(
+    unique_groups,
+    multi_groups,
+    current_priors,
+    min_expression=1.0,
+    min_count_threshold=1.0,
+    sample_name=None,
+):
+    """
+    Single-pass streaming entropy confidence calculator.
+
+    Avoids materializing nested per-(transcript, EqC) assignment dicts by
+    accumulating sum(c * log2(c)), total_assigned, n_sources, unique_singleton,
+    and unique_multimapper directly onto compact expressed-slot arrays.
+    """
+    start_time = time.time()
+    if sample_name is None:
+        sample_name = (
+            current_priors.name if hasattr(current_priors, "name") else "unknown"
+        )
+
+    priors_arr = current_priors.to_numpy(dtype=np.float64, copy=False)
+    idx_arr = current_priors.index.to_numpy()
+    total_transcripts = len(priors_arr)
+
+    track_min = min(min_expression, min_count_threshold)
+    cand_pos = np.flatnonzero(priors_arr >= track_min)
+    cand_ids = idx_arr[cand_pos].tolist()
+    cand_totals = priors_arr[cand_pos].tolist()
+    n_slots = len(cand_ids)
+
+    if min_expression <= min_count_threshold:
+        expr_slot_map = {tid: s for s, tid in enumerate(cand_ids)}
+        any_slot_map = expr_slot_map
+    else:
+        expr_slot_map = {
+            tid: s
+            for s, (tid, tot) in enumerate(zip(cand_ids, cand_totals))
+            if tot >= min_expression
+        }
+        any_slot_map = {tid: s for s, tid in enumerate(cand_ids)}
+
+    logging.info(
+        f"[{sample_name}] Tracking entropy for {len(expr_slot_map):,}/{total_transcripts:,} "
+        f"transcripts with expression >= {min_expression} (streaming)"
+    )
+
+    if n_slots == 0:
+        return {}
+
+    nz_pos = np.flatnonzero(priors_arr != 0.0)
+    prior_nz = dict(zip(idx_arr[nz_pos].tolist(), priors_arr[nz_pos].tolist()))
+    prior_get = prior_nz.get
+    expr_get = expr_slot_map.get
+    any_get = any_slot_map.get
+    log2 = math.log2
+
+    tot_shared = [0.0] * n_slots
+    sum_clogc = [0.0] * n_slots
+    n_shared = [0] * n_slots
+    n_pos_shared = [0] * n_slots
+    u_sing = [0.0] * n_slots
+    has_u_sing = [False] * n_slots
+    u_multi = [0.0] * n_slots
+    has_u_multi = [False] * n_slots
+
+    for feature_tuple, read_count in unique_groups.items():
+        if len(feature_tuple) == 1:
+            s = expr_get(feature_tuple[0])
+            if s is not None:
+                u_sing[s] += read_count
+                has_u_sing[s] = True
+        else:
+            has_expr = False
+            for f in feature_tuple:
+                if f in expr_slot_map:
+                    has_expr = True
+                    break
+            if not has_expr:
+                continue
+
+            total_weight = 0.0
+            for f in feature_tuple:
+                total_weight += prior_get(f, 0.0)
+            if total_weight > 0.0:
+                scale = read_count / total_weight
+                for f in feature_tuple:
+                    s = expr_get(f)
+                    if s is not None:
+                        c = prior_get(f, 0.0) * scale
+                        n_shared[s] += 1
+                        if c > 0.0:
+                            n_pos_shared[s] += 1
+                            tot_shared[s] += c
+                            sum_clogc[s] += c * log2(c)
+
+    for feature_set, read_count in multi_groups.items():
+        if len(feature_set) == 1:
+            s = any_get(next(iter(feature_set)))
+            if s is not None:
+                u_multi[s] += read_count
+                has_u_multi[s] = True
+        else:
+            has_expr = False
+            for f in feature_set:
+                if f in expr_slot_map:
+                    has_expr = True
+                    break
+            if not has_expr:
+                continue
+
+            total_weight = 0.0
+            for f in feature_set:
+                total_weight += prior_get(f, 0.0)
+            if total_weight > 0.0:
+                scale = read_count / total_weight
+                for f in feature_set:
+                    s = expr_get(f)
+                    if s is not None:
+                        c = prior_get(f, 0.0) * scale
+                        n_shared[s] += 1
+                        if c > 0.0:
+                            n_pos_shared[s] += 1
+                            tot_shared[s] += c
+                            sum_clogc[s] += c * log2(c)
+
+    confidence_metrics = {}
+    for s, tid in enumerate(cand_ids):
+        t_count = cand_totals[s]
+        if t_count < min_count_threshold:
+            continue
+
+        us = u_sing[s]
+        um = u_multi[s]
+        total_assigned = tot_shared[s] + us + um
+        if total_assigned <= 0.0:
+            continue
+
+        n_src = n_shared[s] + (1 if has_u_sing[s] else 0) + (1 if has_u_multi[s] else 0)
+        n_pos = n_pos_shared[s] + (1 if us > 0.0 else 0) + (1 if um > 0.0 else 0)
+
+        if n_src <= 1 or n_pos <= 1:
+            entropy = 0.0
+        else:
+            clogc = sum_clogc[s]
+            if us > 0.0:
+                clogc += us * log2(us)
+            if um > 0.0:
+                clogc += um * log2(um)
+            entropy = max(0.0, log2(total_assigned) - clogc / total_assigned)
+
+        u_sing_frac = us / total_assigned
+        u_multi_frac = um / total_assigned
+        shared_frac = 1.0 - (u_sing_frac + u_multi_frac)
+        max_entropy = log2(n_src) if n_src > 1 else 0
+        norm_entropy = entropy / max_entropy if max_entropy > 0 else 0
+
+        confidence_metrics[tid] = {
+            "entropy": entropy,
+            "confidence_score": 1.0 / (1.0 + entropy),
+            "n_sources": n_src,
+            "unique_fraction": u_sing_frac,
+            "normalized_entropy": norm_entropy,
+            "total_count": float(t_count),
+            "shared_read_fraction": shared_frac,
+            "unique_multimapper_fraction": u_multi_frac,
+        }
+
+    elapsed = time.time() - start_time
+    logging.info(
+        f"[{sample_name}] Entropy tracking completed in {elapsed:.1f} seconds (streaming)"
+    )
+    return confidence_metrics
+
+
+_LOCUS_TYPE_NAMES = ("unknown", "gene", "TE")
+
+
+def build_locus_group_arrays(gene_map, te_map, n_total, pos_map=None):
+    """
+    Build compact static arrays mapping feature position -> (group_id_int, type_code)
+    and group_names list (0 -> 'UNKNOWN'). Shared across forked workers via CoW.
+    """
+    locus_group_id = np.zeros(n_total, dtype=np.int32)
+    locus_type_code = np.zeros(n_total, dtype=np.uint8)
+
+    has_gene = gene_map is not None and not gene_map.empty
+    has_te = te_map is not None and not te_map.empty
+    if not has_gene and not has_te:
+        return locus_group_id, locus_type_code, ["UNKNOWN"]
+
+    parts_agg = []
+    if has_gene:
+        g_agg = gene_map["AggregateID"].to_numpy()
+        parts_agg.append(g_agg)
+    if has_te:
+        t_agg = te_map["AggregateID"].to_numpy()
+        parts_agg.append(t_agg)
+
+    combined_agg = np.concatenate(parts_agg) if len(parts_agg) > 1 else parts_agg[0]
+    codes, uniques = pd.factorize(combined_agg, sort=False)
+    group_names = ["UNKNOWN"] + uniques.tolist()
+
+    offset = 0
+    if has_gene:
+        n_g = len(gene_map)
+        g_codes = codes[offset : offset + n_g].astype(np.int32) + 1
+        offset += n_g
+        g_loci = gene_map["LocusID"].to_numpy()
+        if pos_map is None:
+            g_loci_i = g_loci.astype(np.int64, copy=False)
+            valid = (g_loci_i >= 0) & (g_loci_i < n_total)
+            vp = g_loci_i[valid]
+            locus_group_id[vp] = g_codes[valid]
+            locus_type_code[vp] = 1
+        else:
+            for lid, gc in zip(g_loci.tolist(), g_codes.tolist()):
+                p = pos_map.get(lid, -1)
+                if p >= 0:
+                    locus_group_id[p] = gc
+                    locus_type_code[p] = 1
+
+    if has_te:
+        n_t = len(te_map)
+        t_codes = codes[offset : offset + n_t].astype(np.int32) + 1
+        t_loci = te_map["LocusID"].to_numpy()
+        if pos_map is None:
+            t_loci_i = t_loci.astype(np.int64, copy=False)
+            valid = (t_loci_i >= 0) & (t_loci_i < n_total)
+            vp = t_loci_i[valid]
+            locus_group_id[vp] = t_codes[valid]
+            locus_type_code[vp] = 2
+        else:
+            for lid, tc in zip(t_loci.tolist(), t_codes.tolist()):
+                p = pos_map.get(lid, -1)
+                if p >= 0:
+                    locus_group_id[p] = tc
+                    locus_type_code[p] = 2
+
+    return locus_group_id, locus_type_code, group_names
+
+
 def calculate_differential_confidence_vectorized(
     unique_mapper_groups,
     multimapper_classes,
@@ -472,10 +764,12 @@ def calculate_differential_confidence_vectorized(
     te_map=None,
     sample_name=None,
     dominance_threshold=0.5,
+    precomputed_group_arrays=None,
 ):
     """
-    Fully vectorized version without internal parallelization.
-    More efficient when called from already-parallel sample processing.
+    Fast distinguishability calculation using zero-copy CoW group arrays,
+    bytearray expression flags, scalar K==2 / K<=16 fast paths, and O(K log K)
+    sorted prefix sums for large EqCs (K > 16).
     """
     start_time = time.time()
     if sample_name is None:
@@ -488,135 +782,311 @@ def calculate_differential_confidence_vectorized(
         f"transcripts (vectorized)"
     )
 
-    # Create transcript-to-gene lookup
-    transcript_to_gene = {}
-    transcript_to_type = {}
+    priors_arr = np.ascontiguousarray(
+        current_priors.to_numpy(dtype=np.float64, copy=False)
+    )
+    idx_arr = current_priors.index.to_numpy()
+    n_priors = len(priors_arr)
+    is_identity = (
+        n_priors > 0
+        and idx_arr[0] == 0
+        and idx_arr[-1] == n_priors - 1
+        and np.array_equal(idx_arr, np.arange(n_priors))
+    )
 
-    if gene_map is not None:
-        gene_dict = gene_map.set_index("LocusID")["AggregateID"].to_dict()
-        transcript_to_gene.update(gene_dict)
-        for transcript in gene_dict:
-            transcript_to_type[transcript] = "gene"
+    pos_map = (
+        None if is_identity else {idx: i for i, idx in enumerate(idx_arr.tolist())}
+    )
 
-    if te_map is not None:
-        te_dict = te_map.set_index("LocusID")["AggregateID"].to_dict()
-        transcript_to_gene.update(te_dict)
-        for transcript in te_dict:
-            transcript_to_type[transcript] = "TE"
+    if (
+        precomputed_group_arrays is not None
+        and is_identity
+        and len(precomputed_group_arrays[0]) == n_priors
+    ):
+        locus_group_id, locus_type_code, group_names = precomputed_group_arrays
+    else:
+        locus_group_id, locus_type_code, group_names = build_locus_group_arrays(
+            gene_map, te_map, n_priors, pos_map=pos_map
+        )
 
-    # Convert to arrays for vectorized operations
-    priors_array = current_priors.values
-    priors_index = current_priors.index.values
-    priors_lookup = {idx: i for i, idx in enumerate(priors_index)}
+    # Extra fallback map only if a non-identity test passes expressed IDs absent from current_priors
+    extra_gene = None
+    extra_type = None
+    if not is_identity:
+        extra_gene = {}
+        extra_type = {}
+        if gene_map is not None and not gene_map.empty:
+            gd = gene_map.set_index("LocusID")["AggregateID"].to_dict()
+            extra_gene.update(gd)
+            for t in gd:
+                extra_type[t] = "gene"
+        if te_map is not None and not te_map.empty:
+            td = te_map.set_index("LocusID")["AggregateID"].to_dict()
+            extra_gene.update(td)
+            for t in td:
+                extra_type[t] = "TE"
 
-    # Online accumulators — no intermediate storage of per-interaction dicts.
-    # Each transcript gets lightweight running sums instead of lists of dicts.
+    priors_mv = memoryview(priors_arr)
+    gid_mv = memoryview(locus_group_id)
+    type_mv = memoryview(locus_type_code)
+
+    expr_flags = bytearray(n_priors)
+    if is_identity:
+        for t in expressed_transcripts:
+            ti = int(t)
+            if 0 <= ti < n_priors:
+                expr_flags[ti] = 1
+    else:
+        for t in expressed_transcripts:
+            p = pos_map.get(t, -1)
+            if p >= 0:
+                expr_flags[p] = 1
+
     # [0]=total_class_weight, [1]=weighted_avg_dist_sum, [2]=weighted_min_dist_sum,
     # [3]=weighted_abs_inter_dist_sum, [4]=total_dom_reads, [5]=n_competitive_classes
-    transcript_accum = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0])
-    # Per-competitor accumulated weights (needed for hardest_competitor and intra/inter fracs)
-    all_transcript_competitors = defaultdict(lambda: defaultdict(float))
-    # Per-gene external competition weights (only for inter-genic classes, small)
-    transcript_ext_gene_weights = defaultdict(lambda: defaultdict(float))
+    transcript_accum = {}
+    all_transcript_competitors = defaultdict(dict)
+    transcript_ext_gene_weights = defaultdict(dict)
+    inv_one_minus_dom = 1.0 / (1.0 - dominance_threshold)
 
     def _process_one_group_type(groups_dict):
         for feature_set, read_count in groups_dict.items():
-
             if len(feature_set) < 2:
                 continue
 
-            # Convert to array
-            features = np.array(list(feature_set))
+            if is_identity:
+                has_expr = False
+                for f in feature_set:
+                    if 0 <= f < n_priors and expr_flags[f]:
+                        has_expr = True
+                        break
+                if not has_expr:
+                    continue
 
-            # Get indices and filter
-            feature_indices = np.array([priors_lookup.get(f, -1) for f in features])
+                valid_features = [f for f in feature_set if 0 <= f < n_priors]
+                valid_positions = valid_features
+            else:
+                valid_features = []
+                valid_positions = []
+                has_expr = False
+                for f in feature_set:
+                    p = pos_map.get(f, -1)
+                    if p >= 0:
+                        valid_features.append(f)
+                        valid_positions.append(p)
+                        if expr_flags[p]:
+                            has_expr = True
+                if not has_expr:
+                    continue
 
-            valid_mask = feature_indices >= 0
-
-            if not np.any(valid_mask):
+            K = len(valid_positions)
+            if K < 2:
                 continue
 
-            valid_indices = feature_indices[valid_mask]
-            valid_features = features[valid_mask]
-
-            # Check expression
-            expressed_mask = np.array(
-                [f in expressed_transcripts for f in valid_features]
-            )
-
-            if not np.any(expressed_mask):
-                continue
-
-            # Vectorized weight calculation
-            weights = priors_array[valid_indices]
-            total_weight = np.sum(weights)
-
+            weights = [priors_mv[p] for p in valid_positions]
+            total_weight = sum(weights)
             if total_weight < 1e-9:
                 continue
 
-            allocations = weights / total_weight
+            inv_tw = 1.0 / total_weight
+            allocs = [w * inv_tw for w in weights]
+            rc = float(read_count)
 
-            # For each expressed transcript in this class
-            expressed_features = valid_features[expressed_mask]
-            expressed_allocations = allocations[expressed_mask]
-
-            class_genes = {transcript_to_gene.get(t_id) for t_id in valid_features}
-            class_genes = {g for g in class_genes if g is not None}
-            is_inter_genic_class = len(class_genes) > 1
+            first_gid = 0
+            is_inter_genic_class = False
+            for p in valid_positions:
+                g = gid_mv[p]
+                if g > 0:
+                    if first_gid == 0:
+                        first_gid = g
+                    elif g != first_gid:
+                        is_inter_genic_class = True
+                        break
 
             gene_allocations = None
             if is_inter_genic_class:
-                gene_allocations = defaultdict(float)
-                for t_int, alloc in zip(valid_features, allocations):
-                    gene_allocations[transcript_to_gene.get(t_int, "UNKNOWN")] += alloc
+                gene_allocations = {}
+                for p, a in zip(valid_positions, allocs):
+                    gname = group_names[gid_mv[p]]
+                    gene_allocations[gname] = gene_allocations.get(gname, 0.0) + a
 
-            for i, (transcript, my_allocation) in enumerate(
-                zip(expressed_features, expressed_allocations)
-            ):
-                other_mask = np.ones(len(allocations), dtype=bool)
-                other_mask[np.where(valid_features == transcript)[0]] = False
-
-                dominant_reads = 0
-
-                if my_allocation > dominance_threshold:
-                    dominance_credit = (my_allocation - dominance_threshold) / (
-                        1 - dominance_threshold
+            if K == 2:
+                diff01 = abs(allocs[0] - allocs[1])
+                for i in (0, 1):
+                    p_i = valid_positions[i]
+                    if not expr_flags[p_i]:
+                        continue
+                    t_i = valid_features[i]
+                    my_alloc = allocs[i]
+                    w_i = weights[i]
+                    cw = (
+                        (rc / w_i)
+                        if w_i > 0.0
+                        else (math.inf if rc > 0.0 else math.nan)
                     )
-                    dominant_reads = dominance_credit * my_allocation * read_count
+                    dom_r = (
+                        ((my_alloc - dominance_threshold) * inv_one_minus_dom)
+                        * my_alloc
+                        * rc
+                        if my_alloc > dominance_threshold
+                        else 0.0
+                    )
 
-                other_allocations = allocations[other_mask]
-                other_features = valid_features[other_mask]
+                    acc = transcript_accum.get(t_i)
+                    if acc is None:
+                        acc = [0.0, 0.0, 0.0, 0.0, 0.0, 0]
+                        transcript_accum[t_i] = acc
+                    acc[0] += cw
+                    dcw = diff01 * cw
+                    acc[1] += dcw
+                    acc[2] += dcw
+                    acc[4] += dom_r
+                    acc[5] += 1
 
-                diffs = np.abs(my_allocation - other_allocations)
-                avg_diff = np.mean(diffs)
-                min_diff = np.min(diffs)
+                    if is_inter_genic_class:
+                        target_gene = group_names[gid_mv[p_i]]
+                        my_gene_tot = gene_allocations[target_gene]
+                        acc[3] += abs(2.0 * my_gene_tot - 1.0) * cw
+                        ext_d = transcript_ext_gene_weights[t_i]
+                        for gname, ga in gene_allocations.items():
+                            if gname != target_gene:
+                                ext_d[gname] = ext_d.get(gname, 0.0) + cw * ga
+                    else:
+                        acc[3] += cw
 
-                class_weight = read_count / priors_array[priors_lookup[transcript]]
+                    other_f = valid_features[1 - i]
+                    comp_d = all_transcript_competitors[t_i]
+                    comp_d[other_f] = comp_d.get(other_f, 0.0) + cw
 
-                # Accumulate directly into running sums
-                acc = transcript_accum[transcript]
-                acc[0] += class_weight
-                acc[1] += avg_diff * class_weight
-                acc[2] += min_diff * class_weight
-                acc[4] += dominant_reads
-                acc[5] += 1
+            elif K <= 16:
+                inv_km1 = 1.0 / (K - 1)
+                for i in range(K):
+                    p_i = valid_positions[i]
+                    if not expr_flags[p_i]:
+                        continue
+                    t_i = valid_features[i]
+                    my_alloc = allocs[i]
+                    w_i = weights[i]
+                    cw = (
+                        (rc / w_i)
+                        if w_i > 0.0
+                        else (math.inf if rc > 0.0 else math.nan)
+                    )
+                    dom_r = (
+                        ((my_alloc - dominance_threshold) * inv_one_minus_dom)
+                        * my_alloc
+                        * rc
+                        if my_alloc > dominance_threshold
+                        else 0.0
+                    )
 
-                if is_inter_genic_class:
-                    target_gene = transcript_to_gene.get(transcript, "UNKNOWN")
-                    my_gene_total = gene_allocations[target_gene]
-                    abs_score = abs(my_gene_total - (1.0 - my_gene_total))
-                    acc[3] += abs_score * class_weight
-                    for gene, allocation in gene_allocations.items():
-                        if gene != target_gene:
-                            transcript_ext_gene_weights[transcript][gene] += (
-                                class_weight * allocation
-                            )
-                else:
-                    acc[3] += 1.0 * class_weight
+                    s_diff = 0.0
+                    m_diff = 2.0
+                    comp_d = all_transcript_competitors[t_i]
+                    for j in range(K):
+                        if j != i:
+                            dj = abs(my_alloc - allocs[j])
+                            s_diff += dj
+                            if dj < m_diff:
+                                m_diff = dj
+                            cf = valid_features[j]
+                            comp_d[cf] = comp_d.get(cf, 0.0) + cw
 
-                comp_dict = all_transcript_competitors[transcript]
-                for competitor in other_features:
-                    comp_dict[competitor] += class_weight
+                    acc = transcript_accum.get(t_i)
+                    if acc is None:
+                        acc = [0.0, 0.0, 0.0, 0.0, 0.0, 0]
+                        transcript_accum[t_i] = acc
+                    acc[0] += cw
+                    acc[1] += (s_diff * inv_km1) * cw
+                    acc[2] += m_diff * cw
+                    acc[4] += dom_r
+                    acc[5] += 1
+
+                    if is_inter_genic_class:
+                        target_gene = group_names[gid_mv[p_i]]
+                        my_gene_tot = gene_allocations[target_gene]
+                        acc[3] += abs(2.0 * my_gene_tot - 1.0) * cw
+                        ext_d = transcript_ext_gene_weights[t_i]
+                        for gname, ga in gene_allocations.items():
+                            if gname != target_gene:
+                                ext_d[gname] = ext_d.get(gname, 0.0) + cw * ga
+                    else:
+                        acc[3] += cw
+
+            else:
+                # O(K log K) sorted prefix sums for avg_diff & min_diff while
+                # iterating i in 0..K-1 to preserve competitor insertion order.
+                inv_km1 = 1.0 / (K - 1)
+                order = sorted(range(K), key=allocs.__getitem__)
+                s_alloc = [allocs[idx] for idx in order]
+                pref = [0.0] * (K + 1)
+                running = 0.0
+                rank_of = [0] * K
+                for r, idx in enumerate(order):
+                    rank_of[idx] = r
+                    running += s_alloc[r]
+                    pref[r + 1] = running
+                total_a = running
+
+                for i in range(K):
+                    p_i = valid_positions[i]
+                    if not expr_flags[p_i]:
+                        continue
+                    t_i = valid_features[i]
+                    my_alloc = allocs[i]
+                    w_i = weights[i]
+                    cw = (
+                        (rc / w_i)
+                        if w_i > 0.0
+                        else (math.inf if rc > 0.0 else math.nan)
+                    )
+                    dom_r = (
+                        ((my_alloc - dominance_threshold) * inv_one_minus_dom)
+                        * my_alloc
+                        * rc
+                        if my_alloc > dominance_threshold
+                        else 0.0
+                    )
+
+                    r = rank_of[i]
+                    s_diff = (r * my_alloc - pref[r]) + (
+                        (total_a - pref[r + 1]) - (K - 1 - r) * my_alloc
+                    )
+                    if r == 0:
+                        m_diff = s_alloc[1] - my_alloc
+                    elif r == K - 1:
+                        m_diff = my_alloc - s_alloc[K - 2]
+                    else:
+                        d_left = my_alloc - s_alloc[r - 1]
+                        d_right = s_alloc[r + 1] - my_alloc
+                        m_diff = d_left if d_left < d_right else d_right
+
+                    acc = transcript_accum.get(t_i)
+                    if acc is None:
+                        acc = [0.0, 0.0, 0.0, 0.0, 0.0, 0]
+                        transcript_accum[t_i] = acc
+                    acc[0] += cw
+                    acc[1] += (s_diff * inv_km1) * cw
+                    acc[2] += m_diff * cw
+                    acc[4] += dom_r
+                    acc[5] += 1
+
+                    if is_inter_genic_class:
+                        target_gene = group_names[gid_mv[p_i]]
+                        my_gene_tot = gene_allocations[target_gene]
+                        acc[3] += abs(2.0 * my_gene_tot - 1.0) * cw
+                        ext_d = transcript_ext_gene_weights[t_i]
+                        for gname, ga in gene_allocations.items():
+                            if gname != target_gene:
+                                ext_d[gname] = ext_d.get(gname, 0.0) + cw * ga
+                    else:
+                        acc[3] += cw
+
+                    comp_d = all_transcript_competitors[t_i]
+                    for j in range(K):
+                        if j != i:
+                            cf = valid_features[j]
+                            comp_d[cf] = comp_d.get(cf, 0.0) + cw
 
     logging.info(
         f"[{sample_name}] Processing {len(unique_mapper_groups)} unique mapper groups for distinguishability..."
@@ -631,9 +1101,25 @@ def calculate_differential_confidence_vectorized(
     final_scores = {}
 
     for transcript in expressed_transcripts:
+        if is_identity:
+            t_pos = int(transcript)
+            in_b = 0 <= t_pos < n_priors
+        else:
+            t_pos = pos_map.get(transcript, -1)
+            in_b = t_pos >= 0
 
-        my_gene = transcript_to_gene.get(transcript, "UNKNOWN")
-        my_type = transcript_to_type.get(transcript, "unknown")
+        if in_b:
+            my_gid = gid_mv[t_pos]
+            my_gene = group_names[my_gid]
+            my_type = _LOCUS_TYPE_NAMES[type_mv[t_pos]]
+        elif extra_gene is not None:
+            my_gid = 0
+            my_gene = extra_gene.get(transcript, "UNKNOWN")
+            my_type = extra_type.get(transcript, "unknown")
+        else:
+            my_gid = 0
+            my_gene = "UNKNOWN"
+            my_type = "unknown"
 
         acc = transcript_accum.get(transcript)
 
@@ -671,21 +1157,37 @@ def calculate_differential_confidence_vectorized(
             else (None, 0.0)
         )
         total_comp_weight = sum(competitor_weights.values())
-        intra_weight = sum(
-            w
-            for c, w in competitor_weights.items()
-            if transcript_to_gene.get(c) == my_gene
-        )
+        if my_gid > 0:
+            if is_identity:
+                intra_weight = sum(
+                    w for c, w in competitor_weights.items() if gid_mv[c] == my_gid
+                )
+            else:
+                intra_weight = sum(
+                    w
+                    for c, w in competitor_weights.items()
+                    if gid_mv[pos_map[c]] == my_gid
+                )
+        else:
+            intra_weight = 0.0
+
         frac_intra = intra_weight / total_comp_weight if total_comp_weight > 0 else 0.0
         frac_inter = 1.0 - frac_intra
 
-        ext_genes = transcript_ext_gene_weights.get(transcript, {})
+        ext_genes = transcript_ext_gene_weights.get(transcript)
         strongest_external_gene = (
             max(ext_genes.items(), key=lambda item: item[1])[0] if ext_genes else None
         )
 
-        competitor_gene = transcript_to_gene.get(hardest_competitor_id, "UNKNOWN")
-        competitor_type = transcript_to_type.get(hardest_competitor_id, "unknown")
+        if hardest_competitor_id is not None:
+            c_pos = (
+                hardest_competitor_id if is_identity else pos_map[hardest_competitor_id]
+            )
+            competitor_gene = group_names[gid_mv[c_pos]]
+            competitor_type = _LOCUS_TYPE_NAMES[type_mv[c_pos]]
+        else:
+            competitor_gene = "UNKNOWN"
+            competitor_type = "unknown"
 
         if my_gene == competitor_gene and my_gene != "UNKNOWN":
             competition_type = "intra-genic"
@@ -710,9 +1212,7 @@ def calculate_differential_confidence_vectorized(
             "n_competitive_classes": acc[5],
             "n_unique_competitors": len(competitor_weights),
             "hardest_competitor": hardest_competitor_id,
-            "hardest_competitor_gene": transcript_to_gene.get(
-                hardest_competitor_id, "UNKNOWN"
-            ),
+            "hardest_competitor_gene": competitor_gene,
             "strongest_external_competitor_gene": strongest_external_gene,
             "hardest_competitor_weight_frac": (
                 strongest_weight / total_comp_weight if total_comp_weight > 0 else 0.0
@@ -856,6 +1356,10 @@ def save_results_with_confidence(
                 dist_output_df["count"] = expressed_counts[dist_expressed]
                 dist_output_df = dist_output_df.sort_values("count", ascending=False)
                 dist_output_df = decode_transcript_ids(dist_output_df, int_to_string)
+                if "hardest_competitor" in dist_output_df.columns:
+                    dist_output_df = decode_dataframe_columns(
+                        dist_output_df, int_to_string, ["hardest_competitor"]
+                    )
 
                 # Save sparse version
                 output_file = (
@@ -906,7 +1410,9 @@ def save_results_with_confidence(
 
     # Add discord scores
     output_df_sparse["discord_score"] = calculate_junction_read_discord(
-        sample_pre_em_total_counts, current_total_counts
+        sample_pre_em_total_counts,
+        current_total_counts,
+        transcripts=output_df_sparse.index,
     )
 
     # Add overall confidence category
@@ -993,30 +1499,34 @@ def save_results_with_confidence(
                 # Generic default
                 output_df_full[col] = None
 
-        # Create holistic distinguishability
-        output_df_sparse.rename(
+    # Create holistic distinguishability
+    if "distinguishability_score" in output_df_sparse.columns:
+        # Reassign rather than rename(inplace=True), which pandas 3 deprecates.
+        output_df_sparse = output_df_sparse.rename(
             columns={
                 "distinguishability_score": "ambiguous_fraction_distinguishability"
-            },
-            inplace=True,
+            }
         )
-        is_unique_only = output_df_sparse["shared_read_fraction"] == 0
-        output_df_sparse.loc[
-            is_unique_only, "ambiguous_fraction_distinguishability"
-        ] = 1.0
-        output_df_sparse["distinguishability_score"] = (
-            1 - output_df_sparse["shared_read_fraction"]
-        ) * 1.0 + (
-            output_df_sparse["shared_read_fraction"]
-            * output_df_sparse["ambiguous_fraction_distinguishability"]
-        )
-        output_df_sparse["abs_inter_dist"] = (
-            1 - output_df_sparse["shared_read_fraction"]
-        ) * 1.0 + (
-            output_df_sparse["shared_read_fraction"]
-            * output_df_sparse["ambiguous_fraction_abs_inter_dist"]
-        )
+        if "shared_read_fraction" in output_df_sparse.columns:
+            is_unique_only = output_df_sparse["shared_read_fraction"] == 0
+            output_df_sparse.loc[
+                is_unique_only, "ambiguous_fraction_distinguishability"
+            ] = 1.0
+            output_df_sparse["distinguishability_score"] = (
+                1 - output_df_sparse["shared_read_fraction"]
+            ) * 1.0 + (
+                output_df_sparse["shared_read_fraction"]
+                * output_df_sparse["ambiguous_fraction_distinguishability"]
+            )
+            if "ambiguous_fraction_abs_inter_dist" in output_df_sparse.columns:
+                output_df_sparse["abs_inter_dist"] = (
+                    1 - output_df_sparse["shared_read_fraction"]
+                ) * 1.0 + (
+                    output_df_sparse["shared_read_fraction"]
+                    * output_df_sparse["ambiguous_fraction_abs_inter_dist"]
+                )
 
+    if full_feature_set is not None:
         # Update with actual values from sparse dataframe
         output_df_full.update(output_df_sparse)
 
@@ -1056,6 +1566,10 @@ def save_results_with_confidence(
         output_df_sorted = decode_transcript_ids(
             output_df.sort_values("count", ascending=False), int_to_string
         )
+        if "hardest_competitor" in output_df_sorted.columns:
+            output_df_sorted = decode_dataframe_columns(
+                output_df_sorted, int_to_string, ["hardest_competitor"]
+            )
         output_df_sorted.to_csv(
             f"{prefix}_{sample_name}_counts_with_confidence.tsv.gz",
             compression={"method": "gzip", "compresslevel": 1},
@@ -1086,7 +1600,7 @@ def save_results_with_confidence(
         # Take the top 1000 expressed transcripts or all with count > 10, whichever is smaller
         abundant_transcripts = output_df_sparse[output_df_sparse["count"] > 10]
         if len(abundant_transcripts) > 1000:
-            high_conf_df = output_df_sparse.n_largest(1000, "count")
+            high_conf_df = output_df_sparse.nlargest(1000, "count")
         else:
             high_conf_df = abundant_transcripts
 
@@ -1249,41 +1763,42 @@ def categorize_overall_confidence(df):
     )
 
 
-def calculate_junction_read_discord(pre_em_counts, post_em_counts):
+def calculate_junction_read_discord(pre_em_counts, post_em_counts, transcripts=None):
     """
     Continuous discord score with smooth expression-based scaling.
+
+    transcripts: score only these (the caller keeps only its expressed rows);
+    default every transcript in pre_em_counts. Vectorized in NumPy.
     """
-    discord_scores = {}
+    if transcripts is None:
+        valid_idx = pre_em_counts.index.intersection(post_em_counts.index, sort=False)
+    else:
+        cand_idx = pd.Index(transcripts)
+        valid_mask = cand_idx.isin(pre_em_counts.index) & cand_idx.isin(
+            post_em_counts.index
+        )
+        valid_idx = cand_idx if valid_mask.all() else cand_idx[valid_mask]
 
-    for transcript in pre_em_counts.index:
-        if transcript in post_em_counts.index:
-            pre = pre_em_counts[transcript]
-            post = post_em_counts[transcript]
+    if len(valid_idx) == 0:
+        return {}
 
-            if pre > 0:
-                reduction = pre / (post + 1)
+    pre = pre_em_counts.loc[valid_idx].to_numpy(dtype=np.float64, copy=False)
+    post = post_em_counts.loc[valid_idx].to_numpy(dtype=np.float64, copy=False)
 
-                if reduction > 1:
-                    # Base discord (log of reduction)
-                    raw_discord = np.log10(reduction)
+    discord = np.zeros(len(valid_idx), dtype=np.float64)
+    pos_pre = pre > 0
+    if np.any(pos_pre):
+        pre_p = pre[pos_pre]
+        red = pre_p / (post[pos_pre] + 1.0)
+        gt1 = red > 1.0
+        if np.any(gt1):
+            raw_d = np.log10(red[gt1])
+            expr_scale = 1.0 + np.log10(pre_p[gt1] + 10.0) / 4.0
+            d_scaled = raw_d / expr_scale
+            d_final = 4.0 * d_scaled / (1.0 + d_scaled)
+            discord[np.flatnonzero(pos_pre)[gt1]] = d_final
 
-                    # Expression-based scaling (smooth function)
-                    # Higher expression needs more reduction for same discord
-                    expression_scale = 1 + np.log10(pre + 10) / 4
-
-                    # Scaled discord
-                    discord = raw_discord / expression_scale
-
-                    # Smooth capping function (approaches 4 asymptotically)
-                    discord = 4 * discord / (1 + discord)
-                else:
-                    discord = 0
-
-                discord_scores[transcript] = discord
-            else:
-                discord_scores[transcript] = 0
-
-    return discord_scores
+    return dict(zip(valid_idx.tolist(), discord.tolist()))
 
 
 def process_and_save_sample_outputs(args_tuple):
@@ -1322,7 +1837,8 @@ def process_and_save_sample_outputs(args_tuple):
         sample_name,
         sample_pre_em_total_counts,
         verbose_output=verbose_output,
-        full_feature_set=full_feature_set_for_sample,
+        # the full-size frame is only written as the verbose dense file
+        full_feature_set=full_feature_set_for_sample if verbose_output else None,
         int_to_string=int_to_string,
     )
 
@@ -1418,6 +1934,8 @@ def calculate_differential_confidence_parallel(
     te_map=None,
     threads_per_sample=1,
     sample_name=None,
+    dominance_threshold=0.5,
+    precomputed_group_arrays=None,
 ):
     """
     Wrapper that maintains the parallel interface but uses vectorized implementation.
@@ -1436,4 +1954,6 @@ def calculate_differential_confidence_parallel(
         gene_map,
         te_map,
         sample_name=sample_name,
+        dominance_threshold=dominance_threshold,
+        precomputed_group_arrays=precomputed_group_arrays,
     )

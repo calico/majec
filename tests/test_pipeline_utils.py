@@ -328,3 +328,111 @@ class TestFragmentHistMoments:
 
     def test_zero_weights(self):
         assert fragment_hist_moments({150: 0.0}) == (0.0, 0.0, 0.0)
+
+
+def test_terminal_recovery_keeps_splice_competition_outside_the_dropout_zone():
+    """Through 0.2.0, when terminal recovery fired it reset every junction's
+    expectation to the median, switching splice competition off on the whole
+    transcript, not only inside the dropout zone."""
+    from majec.utils.junctions import (
+        calculate_junction_completeness_position_aware_optimized as completeness,
+    )
+
+    order = ["j0", "j1", "j2", "j3", "j4", "j5"]
+    metrics = {
+        # 5' dropout over j0-j1 (polyA), and a weak internal junction j4
+        "T": {"observed_junctions": dict(zip(order, [10, 30, 100, 100, 20, 100]))},
+        # another isoform's alternative splice site competes with j4
+        "C": {"observed_junctions": {"j4alt": 400}},
+    }
+    _, _, details = completeness(
+        metrics,
+        {"T": order},
+        terminal_relax=True,
+        terminal_recovery_rate=2,
+        library_type="polyA",
+        splice_competitor_map={"j4": ["j4alt"]},
+        transcript_info={"T": {"strand": "+"}},
+    )
+    d = details["T"]
+    assert d["terminal_recovery_used"] and d["recovery_point"] == 2
+    assert d["used_splice_competition"]
+    assert d["competitor_adjusted_positions"] == [4]
+    expected = dict(zip(d["worst_positions"], d["worst_expected_values"]))
+    assert expected[4] == 400  # the competitor's level, not the median (65)
+    assert expected[0] < 65  # the dropout zone keeps the recovery expectation
+
+
+class TestTranscriptLengths:
+    """transcript_length is the sum of 1-based inclusive exon lengths. Annotations built
+    before 0.3.0 stored sum(end - start), one base short per exon; loaders correct them.
+    """
+
+    def test_preprocess_lengths_are_inclusive(self, tmp_path):
+        from majec.preprocess import parse_complete_gtf
+
+        gtf = tmp_path / "t.gtf"
+        attrs = 'gene_id "G1"; transcript_id "T1";'
+        gtf.write_text(
+            f"chr1\ttest\ttranscript\t100\t400\t.\t+\t.\t{attrs}\n"
+            f"chr1\ttest\texon\t100\t199\t.\t+\t.\t{attrs}\n"
+            f"chr1\ttest\texon\t301\t400\t.\t+\t.\t{attrs}\n"
+        )
+        tinfo = parse_complete_gtf(str(gtf))[0]
+        assert tinfo["T1"]["transcript_length"] == 200  # 100 + 100 bases
+
+    def test_correct_transcript_lengths(self):
+        from majec.utils.pipeline_utils import (
+            correct_transcript_lengths,
+            TRANSCRIPT_LENGTH_FLAG,
+        )
+
+        ann = {
+            "metadata": {},
+            "transcript_info": {
+                0: {"transcript_length": 198, "n_exons": 2},
+                1: {"transcript_length": 0, "n_exons": 0},
+                2: {"transcript_length": 50},  # no exon count: left as stored
+            },
+        }
+        assert correct_transcript_lengths(ann) == (1, 1)
+        assert [ann["transcript_info"][t]["transcript_length"] for t in (0, 1, 2)] == [
+            200,
+            0,
+            50,
+        ]
+        assert ann["metadata"][TRANSCRIPT_LENGTH_FLAG] is True
+        assert correct_transcript_lengths(ann) == (0, 0)  # idempotent
+        assert ann["transcript_info"][0]["transcript_length"] == 200
+
+    def test_flagged_annotation_untouched(self):
+        from majec.utils.pipeline_utils import (
+            correct_transcript_lengths,
+            TRANSCRIPT_LENGTH_FLAG,
+        )
+
+        ann = {
+            "metadata": {TRANSCRIPT_LENGTH_FLAG: True},
+            "transcript_info": {0: {"transcript_length": 200, "n_exons": 2}},
+        }
+        assert correct_transcript_lengths(ann) == (0, 0)
+        assert ann["transcript_info"][0]["transcript_length"] == 200
+
+    def test_pipeline_loader_corrects_old_annotation(self):
+        import gzip
+        import pickle
+        from pathlib import Path
+        from majec.pipeline import load_preprocessed_annotations
+
+        path = Path(__file__).parent / "data" / "demo_singleend_annotation.pkl.gz"
+        with gzip.open(path, "rb") as fh:
+            raw = pickle.load(fh)
+        assert not raw["metadata"].get(
+            "transcript_length_inclusive"
+        )  # built before 0.3.0
+        tinfo = load_preprocessed_annotations(str(path))[8]
+        for tid, info in raw["transcript_info"].items():
+            assert (
+                tinfo[tid]["transcript_length"]
+                == info["transcript_length"] + info["n_exons"]
+            )

@@ -25,11 +25,22 @@ ROOT = Path(__file__).parent.parent
 
 def test_version_matches_pyproject():
     with open(ROOT / "pyproject.toml", "rb") as fh:
-        declared = tomllib.load(fh)["tool"]["poetry"]["version"]
+        declared = tomllib.load(fh)["project"]["version"]
     assert majec.__version__ == declared, (
         f"majec.__version__ is {majec.__version__} but pyproject.toml declares "
         f"{declared} -- bump both or neither"
     )
+
+
+def test_majec_core_declares_one_version():
+    """maturin takes the version from rust/majec-core/pyproject.toml, cargo from
+    Cargo.toml; a bump must change both."""
+    core = ROOT / "rust" / "majec-core"
+    with open(core / "pyproject.toml", "rb") as fh:
+        py = tomllib.load(fh)["project"]["version"]
+    with open(core / "Cargo.toml", "rb") as fh:
+        cargo = tomllib.load(fh)["package"]["version"]
+    assert py == cargo, f"majec-core pyproject.toml says {py}, Cargo.toml {cargo}"
 
 
 def test_version_matches_conda_recipe():
@@ -44,3 +55,14 @@ def test_version_matches_conda_recipe():
         f"conda recipe builds {match.group(1)} but the package is "
         f"{majec.__version__}"
     )
+
+
+def test_majec_core_version_matches_its_conda_recipe():
+    recipe = ROOT / "conda-recipe" / "majec-core" / "meta.yaml"
+    if not recipe.exists():
+        pytest.skip("majec-core conda recipe not in this checkout")
+    with open(ROOT / "rust" / "majec-core" / "pyproject.toml", "rb") as fh:
+        core = tomllib.load(fh)["project"]["version"]
+    match = re.search(r'{%\s*set\s+version\s*=\s*"([^"]+)"\s*%}', recipe.read_text())
+    assert match, f'no `{{% set version = "..." %}}` line in {recipe}'
+    assert match.group(1) == core, f"recipe builds {match.group(1)}, crate is {core}"

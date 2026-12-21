@@ -3,15 +3,24 @@
 
 import os
 import sqlite3
+import numpy as np
 import pandas as pd
 import pickle
 import gzip
 import sys
 import polars as pl
 import subprocess
+import tempfile
 import argparse
 import json
 from textwrap import dedent
+
+from majec.utils.pipeline_utils import correct_transcript_lengths
+from majec.sample_qc import (
+    TE_CTX_NAMES,
+    classify_te_genomic_context,
+    cohort_qc_warnings,
+)
 
 # --- SCHEMA DEFINITIONS (Constants) ---
 # Type overrides for columns that need explicit typing. Columns not listed
@@ -140,7 +149,7 @@ GROUP_CONFIDENCE_SCHEMA = [
     {"name": "intra_group_competition", "dtype": "REAL"},
     {"name": "inter_group_competition", "dtype": "REAL"},
     {"name": "main_external_competitor", "dtype": "TEXT"},
-    {"name": "is_dominated", "dtype": "TEXT"},
+    {"name": "is_dominated", "dtype": "INTEGER"},
 ]
 
 
@@ -315,6 +324,7 @@ def merge_manifests(manifest_paths):
 
     merged = {
         "annotation_file": None,
+        "samples": [],
         "cache_files": {},
         "per_sample_files": {},
         "summary_files": {
@@ -322,8 +332,11 @@ def merge_manifests(manifest_paths):
             "transcript_tpm": [],
             "aggregated_counts": [],
             "aggregated_tpm": [],
+            "junction_counts": [],
             "group_confidence": [],
+            "sample_qc": [],
         },
+        "runs": [],  # one record per manifest, for the run_info table
         "source_manifests": manifest_paths,  # Track provenance
     }
 
@@ -347,27 +360,22 @@ def merge_manifests(manifest_paths):
             print(f"  Found:    {manifest['annotation_file']}", file=sys.stderr)
             sys.exit(1)
 
-        # Check for sample overlaps in cache files
-        overlap_cache = set(merged["cache_files"].keys()) & set(
-            manifest.get("cache_files", {}).keys()
+        # Samples: the explicit list (0.3.0+), else whatever older manifests name
+        samples = manifest.get("samples") or sorted(
+            set(manifest.get("cache_files", {}))
+            | set(manifest.get("per_sample_files", {}))
         )
-        if overlap_cache:
+        overlap = set(merged["samples"]) & set(samples)
+        if overlap:
             print(
-                f"ERROR: Sample overlap detected in cache files: {overlap_cache}",
+                f"ERROR: Samples appear in more than one manifest: {sorted(overlap)}",
                 file=sys.stderr,
             )
             sys.exit(1)
-
-        # Check for sample overlaps in per-sample files
-        overlap_per_sample = set(merged["per_sample_files"].keys()) & set(
-            manifest.get("per_sample_files", {}).keys()
+        merged["samples"].extend(samples)
+        merged["runs"].append(
+            {"manifest": manifest_path, "samples": samples, **manifest}
         )
-        if overlap_per_sample:
-            print(
-                f"ERROR: Sample overlap detected in per-sample files: {overlap_per_sample}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
 
         # Merge the dictionaries
         merged["cache_files"].update(manifest.get("cache_files", {}))
@@ -382,12 +390,10 @@ def merge_manifests(manifest_paths):
                 else:
                     print(f"    WARNING: Summary file not found: {file_path}")
 
-        print(
-            f"    Added {len(manifest.get('cache_files', {}))} samples from this manifest"
-        )
+        print(f"    Added {len(samples)} samples from this manifest")
 
     # Validate we have at least some data
-    total_samples = len(merged["cache_files"])
+    total_samples = len(merged["samples"])
     if total_samples == 0:
         print("ERROR: No samples found across all manifests!", file=sys.stderr)
         sys.exit(1)
@@ -534,7 +540,25 @@ def parse_and_ingest_metadata(db_path, metadata_file, sample_names_from_manifest
     return sample_string_to_int
 
 
-def ingest_annotation_data(con, cur, anno_data):
+def te_context_codes_for(anno_data):
+    """Genomic-context code of every feature (sample_qc.TE_CTX_*), or None for an
+    annotation without TE loci. Annotations built by this version store the codes;
+    older ones are classified here (seconds on GENCODE + RepeatMasker), the same
+    call majec_run_pipeline makes for its sample QC."""
+    n_total = len(anno_data["int_to_string"])
+    codes = anno_data.get("te_context_codes")
+    if codes is not None and len(codes) == n_total:
+        return codes
+    tx_info = anno_data.get("transcript_info") or {}
+    if not any(inf.get("feature_type") == "te" for inf in tx_info.values()):
+        return None
+    print("  Classifying TE loci by genomic context...")
+    return classify_te_genomic_context(
+        tx_info, n_total, exon_index=anno_data.get("exon_index")
+    )
+
+
+def ingest_annotation_data(con, cur, anno_data, te_context_codes=None):
     """Ingests all annotation context into dedicated tables."""
     print("--- Ingesting annotation context data ---")
 
@@ -544,25 +568,79 @@ def ingest_annotation_data(con, cur, anno_data):
         print("  Annotation data already exists. Skipping.")
         return
 
-    # 1. Ingest Transcript Annotations
+    # 1. Ingest Transcript Annotations (streamed without copying millions of dicts)
     print("  Processing transcript_info...")
-    # Convert the nested dict to a list of dicts for DataFrame creation
-    records = []
-    for tid_int, info in anno_data["transcript_info"].items():
-        record = info.copy()
-        record["transcript_id_int"] = tid_int
-        record["transcript_id_str"] = anno_data["int_to_string"][tid_int]
-        # Add subset info
-        subset_info = anno_data["subset_relationships"].get(tid_int, {})
-        record["is_subset"] = 1 if tid_int in anno_data["subset_relationships"] else 0
-        record["n_supersets"] = len(subset_info.get("supersets", []))
-        records.append(record)
+    tx_info = anno_data.get("transcript_info") or {}
+    if tx_info:
+        i2s = anno_data["int_to_string"]
+        sub_rel = anno_data.get("subset_relationships") or {}
+        info_keys = []
+        seen_keys = set()
+        sample_vals = {}
+        first_keys = None
+        for inf in tx_info.values():
+            if first_keys is None:
+                first_keys = inf.keys()
+                for k, v in inf.items():
+                    seen_keys.add(k)
+                    info_keys.append(k)
+                    if v is not None:
+                        sample_vals[k] = v
+            else:
+                if inf.keys() != first_keys:
+                    for k in inf:
+                        if k not in seen_keys:
+                            seen_keys.add(k)
+                            info_keys.append(k)
+                if len(sample_vals) < len(info_keys):
+                    for k in info_keys:
+                        if k not in sample_vals and inf.get(k) is not None:
+                            sample_vals[k] = inf[k]
 
-    df_transcripts = pd.DataFrame(records)
-    df_transcripts.to_sql(
-        "transcript_annotations", con, if_exists="replace", index=False
-    )
-    del df_transcripts
+        def _sql_col_type(v):
+            if isinstance(v, (bool, int, np.integer)):
+                return "INTEGER"
+            if isinstance(v, (float, np.floating)):
+                return "REAL"
+            return "TEXT"
+
+        col_defs = [f'"{k}" {_sql_col_type(sample_vals.get(k))}' for k in info_keys] + [
+            '"transcript_id_int" INTEGER',
+            '"transcript_id_str" TEXT',
+            '"is_subset" INTEGER',
+            '"n_supersets" INTEGER',
+            '"genomic_context" TEXT',
+        ]
+        cur.execute("DROP TABLE IF EXISTS transcript_annotations")
+        cur.execute(f"CREATE TABLE transcript_annotations ({', '.join(col_defs)})")
+        placeholders = ", ".join(["?"] * (len(info_keys) + 5))
+        codes = te_context_codes
+        n_codes = len(codes) if codes is not None else 0
+
+        def _context(tid_int, inf):
+            # TE loci only; code 0 is "gene"
+            if inf.get("feature_type") != "te" or not (0 <= tid_int < n_codes):
+                return None
+            return TE_CTX_NAMES.get(int(codes[tid_int])) if codes[tid_int] else None
+
+        cur.executemany(
+            f"INSERT INTO transcript_annotations VALUES ({placeholders})",
+            (
+                (
+                    *(inf.get(k) for k in info_keys),
+                    tid_int,
+                    i2s[tid_int],
+                    1 if tid_int in sub_rel else 0,
+                    (
+                        len(sub_rel[tid_int].get("supersets", ()))
+                        if tid_int in sub_rel
+                        else 0
+                    ),
+                    _context(tid_int, inf),
+                )
+                for tid_int, inf in tx_info.items()
+            ),
+        )
 
     # 2. Ingest Subset-Superset Relationships
     print("  Processing subset_relationships...")
@@ -606,15 +684,16 @@ def ingest_annotation_data(con, cur, anno_data):
             "junction_annotations", con, if_exists="replace", index=False
         )
 
-    # 5. Ingest Transcript ID Map (String <-> Int)
+    # 5. Ingest Transcript ID Map (String <-> Int, streamed without list/DataFrame copy)
     string_to_int_map = anno_data.get("string_to_int")
     if string_to_int_map:
-        df_transcript_map = pd.DataFrame(
-            list(string_to_int_map.items()),
-            columns=["transcript_id_str", "transcript_id_int"],
+        cur.execute("DROP TABLE IF EXISTS transcript_id_map")
+        cur.execute(
+            "CREATE TABLE transcript_id_map (transcript_id_str TEXT, transcript_id_int INTEGER)"
         )
-        df_transcript_map.to_sql(
-            "transcript_id_map", con, if_exists="replace", index=False
+        cur.executemany(
+            "INSERT INTO transcript_id_map VALUES (?, ?)",
+            string_to_int_map.items(),
         )
 
     # 6. Junction Mappings
@@ -640,6 +719,7 @@ def ingest_matrix_data_from_multiple_files(
     transcript_map,
     db_path,
     is_aggregated=False,
+    transcript_lookup=None,
 ):
     """
     Process multiple matrix file pairs sequentially.
@@ -673,8 +753,7 @@ def ingest_matrix_data_from_multiple_files(
         f"--- Ingesting {len(counts_files)} matrix file pairs for table: {table_name} ---"
     )
 
-    transcript_lookup = None
-    if not is_aggregated:
+    if not is_aggregated and transcript_lookup is None:
         transcript_lookup = pl.DataFrame(
             {
                 "transcript_id_str": list(transcript_map.keys()),
@@ -843,18 +922,7 @@ def ingest_matrix_data_by_column_batches(
             pl.col("sample_id").replace(sample_map).alias("sample_id_int")
         )
 
-        temp_csv = f"/tmp/temp_matrix_{table_name}_{os.getpid()}_batch{i}.csv"
-        df_long.select(columns_to_write).write_csv(temp_csv, include_header=False)
-        import_commands = f".mode csv\n.import {temp_csv} {table_name}\n"
-        subprocess.run(
-            ["sqlite3", db_path],
-            input=import_commands,
-            text=True,
-            check=True,
-            capture_output=True,  # Prevent output clutter
-        )
-
-        os.remove(temp_csv)
+        _import_csv_into_sqlite(db_path, table_name, df_long, columns_to_write)
 
         del df_counts_batch, df_tpm_batch, df_counts_long, df_tpm_long, df_long
 
@@ -869,6 +937,7 @@ def ingest_per_sample_data(
     type_overrides,
     sample_map,
     transcript_map,
+    transcript_lookup=None,
 ):
     """
     High-performance ingestion function. Reads files using their headers and
@@ -888,12 +957,13 @@ def ingest_per_sample_data(
         table_created = False
 
     # --- Step 2: Loop through all files and ingest them ---
-    transcript_lookup = pl.DataFrame(
-        {
-            "transcript_id_str": list(transcript_map.keys()),
-            "transcript_id_int": list(transcript_map.values()),
-        }
-    )
+    if transcript_lookup is None:
+        transcript_lookup = pl.DataFrame(
+            {
+                "transcript_id_str": list(transcript_map.keys()),
+                "transcript_id_int": list(transcript_map.values()),
+            }
+        )
 
     sql_dtype_map = {
         pl.Int64: "INTEGER",
@@ -930,11 +1000,23 @@ def ingest_per_sample_data(
                 has_header=True,
                 infer_schema_length=1000,
                 schema_overrides=file_overrides,
-                null_values=["", "NA", "None", "nan", "inf"],
+                # not "inf": subset_z_score is +/-inf by design (no reads expected
+                # from the supersets); only entropy's inf is a placeholder, below
+                null_values=["", "NA", "None", "nan"],
             )
 
             if df_sample.is_empty():
                 continue
+
+            # entropy = inf is the pipeline's placeholder for a transcript with no
+            # read sources (n_sources = 0): not computed, so NULL in the database
+            if "entropy" in df_sample.columns:
+                df_sample = df_sample.with_columns(
+                    pl.when(pl.col("entropy").is_infinite())
+                    .then(None)
+                    .otherwise(pl.col("entropy"))
+                    .alias("entropy")
+                )
 
             # Rename the index column (first column, typically unnamed or empty string)
             first_col = df_sample.columns[0]
@@ -990,22 +1072,10 @@ def ingest_per_sample_data(
             ] + data_columns
             df_to_write = df_sample.select(final_db_columns_for_select)
 
-            # Use the ultra-fast CSV to subprocess import method
-            temp_csv = f"temp_ingest_{table_name}_{os.getpid()}_{file_idx}.csv"
-            df_to_write.write_csv(temp_csv, include_header=False)
-
-            import_commands = f".mode csv\n.import {temp_csv} {table_name}\n"
-
-            subprocess.run(
-                ["sqlite3", db_path],
-                input=import_commands,
-                text=True,
-                check=True,
-                capture_output=True,
+            _import_csv_into_sqlite(
+                db_path, table_name, df_to_write, final_db_columns_for_select
             )
-
             del df_sample, df_to_write
-            os.remove(temp_csv)
 
     print(f"  Ingestion for '{table_name}' complete.")
 
@@ -1078,15 +1148,297 @@ def ingest_summary_file(
     df = df.with_columns(pl.col("sample").replace(sample_map).alias("sample_id_int"))
 
     column_names = [col["name"] for col in schema]
-    temp_csv = f"temp_ingest_{table_name}_{os.getpid()}.csv"
-    df.select(column_names).write_csv(temp_csv, include_header=False)
+    _import_csv_into_sqlite(db_path, table_name, df, column_names)
+    con.commit()
 
-    subprocess.run(
-        ["sqlite3", db_path, ".mode csv", f".import {temp_csv} {table_name}"],
-        check=True,
+
+_STAGE_TABLE = "_majec_stage"
+
+
+def _import_csv_into_sqlite(db_path, table_name, df, columns):
+    """Bulk-load df[columns] into table_name with the sqlite3 CLI's .import, the
+    fastest way in. The CSV goes to a private temporary file (tempfile: unique,
+    owner-only, honours TMPDIR) that is removed even if the import fails.
+
+    CSV has no NULL: .import alone stores a missing value as the text '', and
+    polars writes booleans as 'true'/'false' and infinities as 'inf'/'-inf'.
+    In a REAL or INTEGER column SQLite keeps all of these as TEXT, which AVG()
+    then counts as 0 and comparisons sort above every number. So booleans are
+    written as 0/1, and columns holding nulls or non-finite floats load through
+    a staging table that turns '' (and NaN) into NULL and 'inf'/'-inf' into
+    real infinities. Columns map to the table by position, as with .import."""
+    df = df.select(columns)
+    bools = [c for c, t in df.schema.items() if t == pl.Boolean]
+    if bools:
+        df = df.with_columns(pl.col(bools).cast(pl.Int8))
+    select = []
+    for i, (name, dtype) in enumerate(df.schema.items()):
+        col = df.get_column(name)
+        if dtype.is_float() and (col.null_count() or not col.is_finite().all()):
+            select.append(
+                f"CASE c{i} WHEN '' THEN NULL WHEN 'NaN' THEN NULL "
+                f"WHEN 'inf' THEN 9e999 WHEN '-inf' THEN -9e999 ELSE c{i} END"
+            )
+        elif col.null_count():
+            select.append(f"NULLIF(c{i}, '')")
+        else:
+            select.append(f"c{i}")
+    staged = select != [f"c{i}" for i in range(len(select))]
+    fd, temp_csv = tempfile.mkstemp(prefix=f"majec_{table_name}_", suffix=".csv")
+    os.close(fd)
+    try:
+        df.write_csv(temp_csv, include_header=False)
+        if staged:
+            script = (
+                "BEGIN;\n"
+                f"DROP TABLE IF EXISTS {_STAGE_TABLE};\n"
+                f"CREATE TABLE {_STAGE_TABLE} "
+                f"({', '.join(f'c{i}' for i in range(len(select)))});\n"
+                ".mode csv\n"
+                f'.import "{temp_csv}" {_STAGE_TABLE}\n'
+                f"INSERT INTO {table_name} "
+                f"SELECT {', '.join(select)} FROM {_STAGE_TABLE};\n"
+                f"DROP TABLE {_STAGE_TABLE};\n"
+                "COMMIT;\n"
+            )
+        else:
+            script = f'.mode csv\n.import "{temp_csv}" {table_name}\n'
+        subprocess.run(
+            # -bail: stop at the first error, so a failed batch rolls back
+            ["sqlite3", "-bail", db_path],
+            input=script,
+            text=True,
+            check=True,
+            capture_output=True,
+        )
+    finally:
+        os.remove(temp_csv)
+
+
+def _junction_metrics_from_counts(counts_by_junction, junction_map):
+    """Per-transcript junction summary from per-junction counts, in the structure
+    the pipeline caches (and _ingest_junction_data_for_sample reads). Mirrors
+    eqc_builder.build_junction_metrics_from_counts, keyed by junction integer."""
+    metrics = {}
+    for junction_id, count in counts_by_junction.items():
+        if not count:
+            continue
+        info = junction_map.get(junction_id)
+        if info is None:
+            continue
+        unique = info.get("n_transcripts", 1) == 1
+        for transcript in info["transcripts"]:
+            m = metrics.setdefault(
+                transcript,
+                {
+                    "junction_read_count": 0.0,
+                    "unique_junction_reads": 0.0,
+                    "shared_junction_reads": 0.0,
+                    "observed_junctions": {},
+                    "n_unique_junctions": 0,
+                    "n_shared_junctions": 0,
+                },
+            )
+            m["junction_read_count"] += count
+            m["unique_junction_reads" if unique else "shared_junction_reads"] += count
+            m["n_unique_junctions" if unique else "n_shared_junctions"] += 1
+            m["observed_junctions"][junction_id] = count
+    return metrics
+
+
+def ingest_junction_count_files(cur, paths, anno_data, sample_map):
+    """Load {prefix}_junction_counts.tsv tables into junction_counts and
+    transcript_junction_summary. Returns the samples covered."""
+    covered = set()
+    if not paths:
+        return covered
+    print("--- Ingesting junction counts ---")
+    string_to_int = anno_data["junction_string_to_int"]
+    junction_map = anno_data["junction_map"]
+    for path in paths:
+        df = pd.read_csv(path, sep="\t", index_col=0)
+        ids = df.index.map(string_to_int)
+        unknown = int(ids.isna().sum())
+        if unknown:
+            print(
+                f"  WARNING: {unknown} junction(s) in {os.path.basename(path)} are not in "
+                "the annotation; ignored."
+            )
+        df = df[ids.notna()]
+        df.index = ids[ids.notna()].astype(int)
+        for sample in df.columns:
+            if sample not in sample_map:
+                print(f"  WARNING: sample '{sample}' is not in the metadata; skipped.")
+                continue
+            col = df[sample]
+            metrics = _junction_metrics_from_counts(
+                col[col > 0].to_dict(), junction_map
+            )
+            _ingest_junction_data_for_sample(cur, sample_map[sample], metrics)
+            covered.add(sample)
+        print(
+            f"  {os.path.basename(path)}: {df.shape[1]} samples, {len(df):,} junctions"
+        )
+    return covered
+
+
+# Columns of the sample QC TSV that are counts (INTEGER, NULL where missing)
+_SAMPLE_QC_INT_COLUMNS = (
+    "strandedness",
+    "n_primary_reads",
+    "n_gene_assigned",
+    "n_no_feature",
+)
+_SAMPLE_QC_TEXT_COLUMNS = ("mode", "top_rmsk_subfamily")
+_NOTICE_COLUMNS = [
+    "scope",
+    "run_prefix",
+    "cohort",
+    "code",
+    "message",
+    "samples",
+    "details_json",
+]
+
+
+def _notice_row(notice, scope, run_prefix, cohort):
+    details = {
+        k: v for k, v in notice.items() if k not in ("code", "message", "samples")
+    }
+    samples = notice.get("samples")
+    return {
+        "scope": scope,
+        "run_prefix": run_prefix,
+        "cohort": cohort,
+        "code": notice.get("code"),
+        "message": notice.get("message"),
+        "samples": ",".join(map(str, samples)) if samples else None,
+        "details_json": json.dumps(
+            details, default=lambda o: o.item() if hasattr(o, "item") else str(o)
+        ),
+    }
+
+
+def ingest_sample_qc(con, file_list, sample_map, runs):
+    """sample_qc: one row per sample, from each run's {prefix}_sample_qc.tsv.
+    sample_qc_notices: the cohort notices each run raised (scope 'run'), and the
+    same notices re-evaluated over every sample in this database, one cohort per
+    library type (scope 'database'). A chunked project's runs each saw only their
+    own chunk; the 'database' rows see the whole cohort."""
+    if not file_list:
+        print(
+            "  INFO: No sample QC tables in the manifests (runs from MAJEC before 0.3.0). Skipping."
+        )
+        return
+    print(f"--- Ingesting sample QC from {len(file_list)} file(s) ---")
+    qc = pd.concat(
+        [pd.read_csv(p, sep="\t") for p in file_list], ignore_index=True, sort=False
+    )
+    unknown = sorted(set(qc["sample"]) - set(sample_map))
+    if unknown:
+        print(
+            f"  WARNING: {len(unknown)} sample(s) in the sample QC tables are not in "
+            f"this database and are left out: {', '.join(unknown[:5])}"
+            f"{'...' if len(unknown) > 5 else ''}"
+        )
+        qc = qc[~qc["sample"].isin(unknown)].reset_index(drop=True)
+
+    rows = []
+    for run in runs:
+        for notice in run.get("sample_qc_warnings") or []:
+            rows.append(_notice_row(notice, "run", run.get("run_prefix"), None))
+    n_run = len(rows)
+    if not qc.empty and {"mode", "strandedness"} <= set(qc.columns):
+        for (mode, strand), cohort in qc.groupby(["mode", "strandedness"], sort=True):
+            label = f"{mode}, strandedness {int(strand)}"
+            notices = cohort_qc_warnings(
+                cohort.reset_index(drop=True),
+                int(strand),
+                mode == "long_read",
+                "the sample_qc table",
+            )
+            rows.extend(_notice_row(n, "database", None, label) for n in notices)
+    pd.DataFrame(rows, columns=_NOTICE_COLUMNS).to_sql(
+        "sample_qc_notices", con, if_exists="replace", index=False
     )
 
-    os.remove(temp_csv)
+    for col in _SAMPLE_QC_INT_COLUMNS:
+        if col in qc.columns:
+            qc[col] = pd.to_numeric(qc[col], errors="coerce").round().astype("Int64")
+    for col in _SAMPLE_QC_TEXT_COLUMNS:
+        if col in qc.columns:
+            qc[col] = qc[col].astype(object).where(qc[col].notna(), None)
+    qc.insert(0, "sample_id_int", qc["sample"].map(sample_map).astype("int64"))
+    qc = qc.drop(columns="sample")
+    qc.to_sql("sample_qc", con, if_exists="replace", index=False)
+    con.commit()
+    print(
+        f"  sample_qc: {len(qc)} samples; sample_qc_notices: {n_run} from the runs, "
+        f"{len(rows) - n_run} re-evaluated over the database"
+    )
+
+
+def write_run_info(con, runs):
+    """run_info: one row per run manifest, for provenance (and for readers that
+    need to know which outputs a run wrote)."""
+    rows = []
+    for run in runs:
+        outputs = run.get("outputs", {})
+        args = run.get("arguments", {})
+        rows.append(
+            {
+                "run_prefix": run.get("run_prefix"),
+                "manifest": os.path.abspath(run["manifest"]),
+                "majec_version": run.get("majec_version"),
+                "run_timestamp_utc": run.get("run_timestamp_utc"),
+                "annotation_file": run.get("annotation_file"),
+                "junction_counts_rule": run.get("junction_counts", ""),
+                "samples": ",".join(run["samples"]),
+                "output_tpm": int(
+                    bool(outputs.get("output_tpm", args.get("output_tpm")))
+                ),
+                "output_confidence": int(bool(outputs.get("output_confidence"))),
+                "verbose_output": int(bool(outputs.get("verbose_output"))),
+                "light": int(bool(outputs.get("light"))),
+                "arguments_json": json.dumps(args) if args else "",
+            }
+        )
+    pd.DataFrame(rows).to_sql("run_info", con, if_exists="replace", index=False)
+    con.commit()
+
+
+def write_table_descriptions(con):
+    """table_descriptions: what every table and column holds, with row counts, so
+    the database documents itself. Run last, after every table exists."""
+    from majec.db_descriptions import ID_COLUMNS, TABLES
+
+    cur = con.cursor()
+    present = {
+        r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    rows = []
+    for table, (description, filled_by, columns) in TABLES.items():
+        if table == "table_descriptions":
+            n_rows = None
+        elif table in present:
+            n_rows = cur.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        else:
+            n_rows = 0
+            description = f"{description} NOT IN THIS DATABASE."
+        rows.append((table, "", description, filled_by, n_rows))
+        if table in present:
+            actual = [r[1] for r in cur.execute(f"PRAGMA table_info({table})")]
+        else:
+            actual = [c for c in columns if c != "*"]
+        for col in actual:
+            text = columns.get(col) or ID_COLUMNS.get(col) or columns.get("*", "")
+            rows.append((table, col, text, None, None))
+    df = pd.DataFrame(
+        rows,
+        columns=["table_name", "column_name", "description", "filled_by", "n_rows"],
+    )
+    df["n_rows"] = df["n_rows"].astype("Int64")  # INTEGER, NULL for column rows
+    df.to_sql("table_descriptions", con, if_exists="replace", index=False)
     con.commit()
 
 
@@ -1099,12 +1451,7 @@ def process_cache_files(con, cur, cache_path_map, sample_map):
         print("  INFO: No cache files listed in the manifest. Skipping.")
         return
 
-    # Check if tables are already populated
-    cur.execute("SELECT COUNT(*) FROM transcript_junction_summary")
-    if cur.fetchone()[0] > 0:
-        print("  Junction/coverage tables already contain data. Skipping ingestion.")
-        return
-
+    # (main() skips the whole junction step when these tables already hold data)
     file_count = len(cache_path_map)
     for i, (sample_name, cache_file_path) in enumerate(cache_path_map.items()):
         print(
@@ -1192,13 +1539,15 @@ def create_indexes(cur):
 
     # Helper function for cleaner code
     def index_table(table, pk_cols, other_indexes=[]):
-        # Skip tables that weren't produced by this run (e.g. priors /
-        # counts_with_confidence are omitted under --light) so index creation
-        # doesn't fail with "no such table".
+        # Optional tables (priors, counts_with_confidence) exist only when the
+        # runs wrote their files, i.e. used --output_confidence.
         if not cur.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
         ).fetchone():
-            print(f"  Skipping {table} (not present, e.g. --light run)")
+            print(
+                f"  {table}: not in this database (the runs did not use "
+                "--output_confidence); skipping its indexes"
+            )
             return
         print(f"  Indexing {table}...")
         if pk_cols:
@@ -1297,16 +1646,7 @@ def main():
     print(f" Processing {len(args.run_manifests)} manifest files")
     manifest = merge_manifests(args.run_manifests)
 
-    if "per_sample_files" in manifest and manifest["per_sample_files"]:
-        sample_names = list(manifest["per_sample_files"].keys())
-    elif "cache_files" in manifest and manifest["cache_files"]:
-        sample_names = list(manifest["cache_files"].keys())
-    else:
-        print(
-            "ERROR: Cannot derive sample list. Manifest is missing 'per_sample_files' or 'cache_files' keys.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    sample_names = manifest["samples"]
     print(f"Found {len(sample_names)} samples in the manifest.")
 
     # Get the sub-dictionary for per-sample files from the manifest
@@ -1352,11 +1692,54 @@ def main():
         print("Loading annotation data...")
         with gzip.open(annotation_path, "rb") as f:
             anno_data = pickle.load(f)
+        n_fixed, n_unfixed = correct_transcript_lengths(anno_data)
+        if n_fixed:
+            print(
+                f"  Transcript lengths: added one base per exon to {n_fixed:,} transcripts "
+                "(annotation built before 0.3.0)"
+            )
+        if n_unfixed:
+            print(
+                f"  WARNING: {n_unfixed:,} transcripts have no exon count; lengths as stored"
+            )
 
-        ingest_annotation_data(con, cur, anno_data)
+        # TE genomic context needs the exon index, which is freed next
+        te_context_codes = te_context_codes_for(anno_data)
 
-        # Now we can get the transcript map from the annotation data for other ingest functions
-        transcript_map = anno_data["string_to_int"]
+        # Free BAM-scan and prior-model structures never read by majec_build_db
+        for _unused_key in (
+            "exon_index",
+            "junction_unstranded",
+            "transcript_lengths",
+            "gene_to_transcripts",
+            "te_to_transcripts",
+            "all_mappings",
+            "tsl_map",
+            "unique_territory",
+            "splice_competitor_map",
+            "transcript_expected_junctions",
+        ):
+            anno_data.pop(_unused_key, None)
+
+        ingest_annotation_data(con, cur, anno_data, te_context_codes=te_context_codes)
+        del te_context_codes
+
+        # Build transcript_lookup once and free large transcript-level annotation structures
+        i2s = anno_data.pop("int_to_string")
+        transcript_lookup = pl.DataFrame(
+            {
+                "transcript_id_str": i2s,
+                "transcript_id_int": np.arange(len(i2s), dtype=np.int64),
+            }
+        )
+        del i2s
+        for _done_key in (
+            "transcript_info",
+            "subset_relationships",
+            "transcript_junction_order",
+            "string_to_int",
+        ):
+            anno_data.pop(_done_key, None)
 
         # Ingest main data tables
         ingest_per_sample_data(
@@ -1368,7 +1751,8 @@ def main():
             "metrics_sparse",
             COUNTS_WITH_CONFIDENCE_TYPE_OVERRIDES,
             sample_map,
-            transcript_map,
+            None,
+            transcript_lookup=transcript_lookup,
         )
 
         ingest_per_sample_data(
@@ -1380,7 +1764,8 @@ def main():
             "priors",
             PRIORS_TYPE_OVERRIDES,
             sample_map,
-            transcript_map,
+            None,
+            transcript_lookup=transcript_lookup,
         )
 
         # Use wrappers for multiple files
@@ -1404,10 +1789,12 @@ def main():
             summary_files_map.get("transcript_counts", []),
             summary_files_map.get("transcript_tpm", []),
             sample_map,
-            transcript_map,
+            None,
             args.output_db,
             is_aggregated=False,
+            transcript_lookup=transcript_lookup,
         )
+        del transcript_lookup
 
         ingest_summary_files_multiple(
             con,
@@ -1418,10 +1805,39 @@ def main():
             sample_map,
         )
 
-        cache_path_map = manifest.get("cache_files", {})
-
-        # Ingest junction and coverage data from cache
-        process_cache_files(con, cur, cache_path_map, sample_map)
+        # Junction counts: from {prefix}_junction_counts.tsv (0.3.0+); runs from
+        # older versions have only their cache files, which are read as before.
+        cur.execute("SELECT COUNT(*) FROM transcript_junction_summary")
+        if cur.fetchone()[0] > 0:
+            print("--- Junction tables already contain data. Skipping. ---")
+        else:
+            covered = ingest_junction_count_files(
+                cur, summary_files_map.get("junction_counts", []), anno_data, sample_map
+            )
+            legacy = {
+                s: p
+                for s, p in manifest.get("cache_files", {}).items()
+                if s not in covered
+            }
+            if legacy:
+                print(
+                    f"  {len(legacy)} sample(s) come from runs without a junction-count "
+                    "table (MAJEC before 0.3.0); reading their junction counts from "
+                    "the cache files instead. Those counts are per alignment record."
+                )
+                process_cache_files(con, cur, legacy, sample_map)
+            missing = [s for s in sample_names if s not in covered and s not in legacy]
+            if missing:
+                print(
+                    f"  WARNING: no junction counts for {len(missing)} sample(s) "
+                    f"({', '.join(missing[:5])}{'...' if len(missing) > 5 else ''}): "
+                    "their runs predate 0.3.0 and did not use --use_cache."
+                )
+        con.commit()
+        ingest_sample_qc(
+            con, summary_files_map.get("sample_qc", []), sample_map, manifest["runs"]
+        )
+        write_run_info(con, manifest["runs"])
         create_indexes(cur)
 
         # supplemental indexing
@@ -1437,6 +1853,8 @@ def main():
         cur.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_junction_id_map_int ON junction_id_map (junction_id_int);"
         )
+        con.commit()
+        write_table_descriptions(con)
 
     except Exception as e:
         print(f"\nFATAL ERROR occurred during database creation: {e}", file=sys.stderr)

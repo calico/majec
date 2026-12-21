@@ -62,7 +62,7 @@ Build the STAR index with the same gene GTF you give to `majec_precompute_annota
 ### Other Aligners
 
 - **HISAT2** writes `NH`. It reports at most `-k` alignments per read (default 5 for a standard index), so raise `-k` for TE work. HISAT2 writes SAM, so sort it into a BAM, for example `hisat2 ... | samtools sort -o sample.bam`. Use the [tag check](#check-the-alignment-tags) to see which tags your BAM carries.
-- **Short-read aligners that do not write NH** are not a supported input. Without NH, the pure-Python builder (pysam) counts every read as unique. With the compiled builder (majec-core), the experimental long-read mode switches on (see [Long reads](#long-reads-minimap2-experimental)).
+- **Short-read aligners that do not write NH** are not a supported input. Without NH, the pure-Python builder (pysam) counts every read as unique. With the compiled builder (majec-core), read-name multiplicity derivation switches on automatically (for ONT and PacBio BAMs, pass `--long_read`; see [Long Reads](#long-reads-ont--pacbio)).
 
 ## What MAJEC Reads From a BAM
 
@@ -70,9 +70,9 @@ Build the STAR index with the same gene GTF you give to `majec_precompute_annota
 
 | Tag | Used for | If missing |
 |-----|----------|------------|
-| `NH` | Multiplicity. An alignment with `NH` = 1 and MAPQ ≥ 30 is unique. An alignment with `NH` > 1 belongs to a multimapper, whatever its MAPQ. Unique alignments with MAPQ < 30 are not counted. | With majec-core and the default `--derive_multiplicity auto`, MAJEC derives multiplicity from read names if none of the first 10,000 mapped records carries `NH` (experimental, see below). With the pure-Python builder, reads without `NH` are counted as unique, their secondary alignments are discarded, and the log warns when more than 1% of primary alignments lack the tag. |
+| `NH` | Multiplicity. An alignment with `NH` = 1 and MAPQ ≥ 30 is unique. An alignment with `NH` > 1 belongs to a multimapper, whatever its MAPQ. Unique alignments with MAPQ < 30 are not counted. | With majec-core and `--long_read` (or the default `--derive_multiplicity auto`), MAJEC derives multiplicity from read names if none of the first 10,000 mapped records carries `NH` (see below). With the pure-Python builder, reads without `NH` are counted as unique, their secondary alignments are discarded, and the log warns when more than 1% of primary alignments lack the tag. |
 | `HI` | Pairing the two mates of each alignment of a multimapping paired-end fragment, so that mates are matched at the same locus. | All alignments of a fragment share one key, so a mate at one locus can be paired with a mate at another. |
-| `AS` | Only the experimental no-NH mode, and only when `--lr_score_ratio` is above 0. | Not needed for short reads. |
+| `AS` | Only in `--long_read` / no-NH mode when `--lr_score_ratio` is above 0. | Not needed for short reads. |
 
 ### Which records are used
 
@@ -128,20 +128,70 @@ MAJEC names each sample after its BAM file. It removes a chain of trailing suffi
 - These names must match the `sample_id` column of the metadata file used by `majec_build_db` (see [post_quantification.md](post_quantification.md)).
 - In 0.1.5, STAR's default `Aligned.sortedByCoord.out.bam` was named `Aligned`. Update existing metadata files if your BAMs use that name.
 
-## Long Reads (minimap2, Experimental)
+## Long Reads (ONT & PacBio)
 
-minimap2 does not write `NH`. With the compiled builder (majec-core) installed, MAJEC detects this and derives each read's multiplicity from how many alignments carry its name, so multimapping long reads reach the EM. The pure-Python builder cannot do this: it stops with an error if you pass `--derive_multiplicity on`, `--lr_score_ratio` or `--lr_min_mapq`. See [installation.md](installation.md) for majec-core.
+MAJEC 0.3.0 includes a dedicated long-read BAM scanner behind `--long_read`, separate from the short-read scanner. **It is implemented only in majec-core**, the compiled Rust builder, so `--long_read` needs `pip install "majec[rust]"` (see [Choosing a builder](installation.md#choosing-a-builder)); there is no pure-Python long-read mode. It supports Oxford Nanopore direct RNA (RNA004 / RNA002), ONT direct cDNA and PCR-cDNA (R10.4.1 / R9.4.1), and PacBio Iso-Seq / Kinnex HiFi aligned to the genome with `minimap2` or `pbmm2`.
 
-Long-read quantification is **experimental**. It has been checked for correctness on ONT libraries, but its accuracy against dedicated long-read quantifiers has not been established.
+### Recommended `minimap2` Commands
+
+1. **Build a junction BED12 file from your gene GTF** so `minimap2` snaps splice junctions to annotated boundaries:
+
+   ```bash
+   paftools.js gff2bed genes.gtf > junctions.bed
+   ```
+
+   > **Note on GTF ordering:** `paftools.js gff2bed` requires exons of the same transcript to appear contiguously (standard GENCODE/Ensembl GTFs already satisfy this). If your GTF was coordinate-sorted or has interleaved transcripts, group exons by `transcript_id` before converting; otherwise `paftools.js` splits transcripts into single-exon records and drops most introns.
+
+2. **Align to the genome** matching your library chemistry, keeping secondary alignments (`--secondary=yes -N 20 -p 0.8`; raise `-N` to `50` for TE-focused runs):
+
+   ```bash
+   # PacBio HiFi / Iso-Seq / Kinnex (oriented sense reads -> --strandedness 1)
+   minimap2 -ax splice:hq -uf --junc-bed junctions.bed -G 200k \
+       --secondary=yes -N 20 -p 0.8 -t 16 genome.fa reads.fastq.gz \
+       | samtools sort -@ 4 -o sample.bam
+
+   # ONT RNA004 direct RNA (Q20+ sense reads -> --strandedness 1)
+   minimap2 -ax splice -uf --junc-bed junctions.bed -G 200k \
+       --secondary=yes -N 20 -p 0.8 -t 16 genome.fa reads.fastq.gz \
+       | samtools sort -@ 4 -o sample.bam
+
+   # Older ONT RNA002 direct RNA (lower accuracy -> add -k14; --strandedness 1)
+   minimap2 -ax splice -uf -k14 --junc-bed junctions.bed -G 200k \
+       --secondary=yes -N 20 -p 0.8 -t 16 genome.fa reads.fastq.gz \
+       | samtools sort -@ 4 -o sample.bam
+
+   # ONT cDNA / direct cDNA (unstranded -> --strandedness 0; MAJEC infers strand from ts:A)
+   minimap2 -ax splice --junc-bed junctions.bed -G 200k \
+       --secondary=yes -N 20 -p 0.8 -t 16 genome.fa reads.fastq.gz \
+       | samtools sort -@ 4 -o sample.bam
+   ```
+
+   - **Max intron size (`-G`):** `minimap2`'s default `-G 200k` covers >99% of human introns at ~12–20 GB RAM. Raising `-G` to `1000k` alongside `-N 20 -t 16` can spike DP alignment memory above 64–96 GB; only raise `-G` on high-memory nodes if very long introns matter for your genes of interest.
+   - **Keep secondary alignments:** do not pass `--secondary=no`. Secondary alignments carry the alternative loci of multimapping reads (gene families, paralogs, and TEs) into MAJEC's EM.
+   - **Prefer a genome without alt-haplotype contigs** (GENCODE's `GRCh38.primary_assembly.genome.fa` or the GRCh38 no-alt analysis set). With UCSC `hg38.fa`, reads in alt-covered regions (MHC, KIR, LILR) also align equally well to the alt copies. MAJEC still counts such a read as unique at its one annotated locus, but it weights the read's junction counts `1/NH`, which weakens the coverage-profile priors in those regions.
+   - **Unguided BAMs and `pbmm2`:** existing BAMs aligned without `--junc-bed` or with `pbmm2` work directly — `--long_read` snaps shifted splice junctions within `±5 bp` (`--lr_junc_slop`) and gracefully handles missing `AS`/`de`/`ts` tags (for `pbmm2`, pass `--strandedness 1` for oriented FLNC reads).
+
+### Zero-Sort Streaming Mode (O(1) Scan RAM)
+
+`minimap2` writes all alignments of a read together and marks its output `@HD SO:unsorted GO:query` (checked with minimap2 2.30). Converting that output to BAM without sorting lets `majec_run_pipeline --long_read` stream it in constant scan memory, with counts bit-identical to the same reads coordinate-sorted:
 
 ```bash
-minimap2 -ax splice genome.fa sample.fastq.gz | samtools sort -o sample.bam
+minimap2 -ax splice -uf --junc-bed junctions.bed -G 200k \
+    --secondary=yes -N 20 -p 0.8 -t 16 genome.fa reads.fastq.gz \
+  | samtools view -@ 4 -b -o sample.unsorted.bam -
 ```
 
-- Keep secondary alignments: do not pass `--secondary=no`. minimap2 writes up to `-N` secondary alignments per read (default 5).
-- In this mode, reads are processed as single-end, even if `--paired_end` is passed.
-- `--lr_score_ratio` (default 0) keeps every reported alignment. Raising it assigns each read to whichever locus scores highest, which on noisy long reads can move reads between a gene and its pseudogene copies.
-- `--lr_min_mapq` (default 0, off) sets a MAPQ floor for reads that resolve as unique. See [usage_guide.md](usage_guide.md).
+A name-sorted BAM (`samtools sort -n`, header `SO:queryname`) streams too. MAJEC streams only when the header promises grouping by read name (`SO:queryname`, or `GO:query` on an unsorted file; it ignores `GO:query` under `SO:coordinate`, which samtools 1.6 leaves behind after a coordinate sort), and it checks the promise as it reads: if a read's alignments are not together, it stops with an error rather than miscounting. Do not edit a header to claim `SO:queryname` for data that is not name-sorted; other tools trust it.
+
+### Strandedness for Long-Read Libraries
+
+| Protocol | `--strandedness` | Notes |
+|---|---|---|
+| ONT direct RNA (RNA004 / RNA002) | `1` | Native RNA molecules align on the transcript sense strand. |
+| PacBio Iso-Seq / Kinnex FLNC (`minimap2 -uf` or `pbmm2`) | `1` | Poly(A)-oriented full-length non-chimeric reads align on the transcript sense strand. |
+| ONT cDNA / direct cDNA (unstranded) | `0` | MAJEC automatically uses `minimap2`'s `ts:A` (or `XS:A`) splice-motif strand tag per spliced read, falling back to unstranded matching when no strand-matched candidate exists (disable with `--no_lr_ts_strand`). |
+
+See [Usage Guide](usage_guide.md#parameter-reference) for all `--long_read` pipeline flags, and [Long-Read Validation](long_read_validation.md) for benchmarks across ONT direct RNA, ONT cDNA, PacBio Iso-Seq/HiFi, and joint gene+TE datasets.
 
 ## Post-Alignment Checks
 

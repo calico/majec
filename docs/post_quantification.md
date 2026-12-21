@@ -20,16 +20,14 @@ After `majec_run_pipeline`, four tools take results from one or more runs throug
   BiocManager::install(c("DESeq2", "apeglm", "genefilter"))
   ```
 
-- **Pipeline flags.** The database is built from files that `majec_run_pipeline` writes only with certain flags:
+- **Pipeline flags.** `majec_build_db` builds from any run, `--light` included: counts, TPM and junction counts are always written. What else the database holds depends on the run's flags:
 
-  | Flag | Why it is needed |
-  |------|------------------|
-  | `--use_cache` | The per-sample junction-coverage tables are read from the cache files listed in the run manifest. Without caching the database builds, but those tables are empty. |
-  | `--output_confidence` | Needed for the per-sample confidence and prior-adjustment tables, which transcript-level confidence modes and `majec_visualize` use. The manifest lists these files only when this flag is set. |
-  | `--calculate_group_confidence` | Writes the gene/TE-level confidence used by `majec_prepare_deseq2 --level gene` with `--confidence_mode append` or `variance`. |
-  | `--output_tpm` | Optional. Without it, the count tables are loaded with their `tpm` column left empty (NULL). |
+  | Flag | Adds |
+  |------|------|
+  | `--output_tpm` | The `tpm` columns (NULL without it). |
+  | `--output_confidence` | The `priors`, `counts_with_confidence` and `group_confidence` tables. `majec_visualize` needs them, as do the `append` and `variance` modes of `majec_prepare_deseq2`. |
 
-  Do not use `--light`: it turns off confidence metrics and prior tracking. The manifest records absolute paths to the annotation file, cache files and outputs, so keep them in place until the database is built. If you move them, edit the paths in the manifest.
+  The manifest records absolute paths to the annotation file and outputs, so keep them in place until the database is built. If you move them, edit the paths in the manifest. Runs from MAJEC before 0.3.0 wrote no junction-count table; for them `majec_build_db` reads junction counts from the cache files instead, so those runs needed `--use_cache`.
 
 **Counting unit.** For paired-end data, 0.2.0 counts each fragment once. 0.1.5 counted each mate of a uniquely mapped pair separately, so 0.2.0 unique counts are about half of 0.1.5's (single-end data is unaffected). `majec_build_db` does not check versions, so quantify every sample in one database with the same MAJEC version. See [`CHANGELOG.md`](../CHANGELOG.md).
 
@@ -83,12 +81,18 @@ MCF7_DrugA_R2	MCF7	DrugA	2	Day2
 | `sample_metadata`, `metadata_schema` | Sample metadata and variable types | `--metadata_file` |
 | `aggregated_counts_tpm` | Gene and TE subfamily counts and TPM (`group_id`, `count`, `tpm`) | `_total_EM_aggregated_counts.tsv`, `_total_EM_aggregated_TPM.tsv` |
 | `final_counts_tpm` | Transcript and TE locus counts and TPM | `_total_EM_counts.tsv`, `_total_EM_TPM.tsv` |
-| `counts_with_confidence` | Per-sample transcript confidence metrics | `_{sample}_transcript_metrics_SPARSE.tsv.gz` |
-| `priors` | Per-sample prior adjustments (junction boost, TSL, completeness and subset penalties) | `_{sample}_prior_adjustments.tsv.gz` |
-| `group_confidence` | Per-sample gene/TE-level confidence metrics | `_group_confidence_comprehensive.tsv.gz` |
-| `junction_counts`, `transcript_junction_summary` | Per-sample annotated-junction counts, including multimapping alignments that span annotated junctions | Cache files |
-| `transcript_annotations`, `transcript_junctions`, `junction_annotations`, `subset_supersets`, `transcript_id_map`, `junction_id_map` | Annotation context | Annotation file |
+| `counts_with_confidence` | Per-sample transcript confidence metrics (`--output_confidence`) | `_{sample}_transcript_metrics_SPARSE.tsv.gz` |
+| `priors` | Per-sample prior adjustments: junction boost, TSL, completeness and subset penalties (`--output_confidence`) | `_{sample}_prior_adjustments.tsv.gz` |
+| `group_confidence` | Per-sample gene/TE-level confidence metrics (`--output_confidence`; empty otherwise) | `_group_confidence_comprehensive.tsv.gz` |
+| `junction_counts`, `transcript_junction_summary` | Per-sample annotated-junction counts, the same ones the priors use: once per fragment, weighted 1/NH, so they can be fractional | `_junction_counts.tsv` (cache files for runs before 0.3.0) |
+| `transcript_annotations`, `transcript_junctions`, `junction_annotations`, `subset_supersets`, `transcript_id_map`, `junction_id_map` | Annotation context; TE loci also carry their `genomic_context` (exonic or intronic, sense or antisense, near a gene, intergenic) | Annotation file |
+| `sample_qc` | One row per sample: splicing, pre-mRNA, gDNA and strand meters from the BAM scan, and TE share by class and genomic context | `_sample_qc.tsv` |
+| `sample_qc_notices` | Cohort QC notices (pre-mRNA or gDNA driving TE share, wrong `--strandedness`, ...): as each run raised them (`scope = 'run'`), and re-evaluated over every sample in the database (`scope = 'database'`), which for chunked runs is the only view of the whole cohort | Run manifests, `_sample_qc.tsv` |
 | `sample_normalization` | Size factors | Added by `majec_add_norm_factors` |
+| `run_info` | One row per run: MAJEC version, annotation, samples, output switches and every pipeline argument | Run manifests |
+| `table_descriptions` | What every table and column holds, with each table's row count | Written by `majec_build_db` |
+
+**The database describes itself.** `table_descriptions` has one row per table (with an empty `column_name`, what fills the table, and its row count) and one per column. It is meant for anyone exploring the database without these docs, including an LLM agent: start with `SELECT * FROM table_descriptions WHERE column_name = ''`. A table the runs did not produce is listed with 0 rows and marked as not in the database.
 
 The database is plain SQLite, so you can query it from R, Python or the command line:
 
@@ -97,6 +101,17 @@ sqlite3 -header -separator $'\t' my_project.db \
     "SELECT sm.sample_id, a.group_id, a.count
      FROM aggregated_counts_tpm a JOIN sample_metadata sm USING (sample_id_int)
      WHERE a.group_id = 'MYH9';"
+```
+
+Library QC sits next to TE share in `sample_qc`. The cohort notices for the whole database are in `sample_qc_notices`. With a metadata file, the same join can check whether a coupling also holds within each group.
+
+```bash
+sqlite3 -header -separator $'\t' my_project.db \
+    "SELECT sm.sample_id, q.te_pct_canonical, q.intronic_non_te_sense_ratio,
+            q.gene_spliced_frac, q.intronic_antisense_to_sense
+     FROM sample_qc q JOIN sample_metadata sm USING (sample_id_int);"
+sqlite3 my_project.db \
+    "SELECT code, cohort, message FROM sample_qc_notices WHERE scope = 'database';"
 ```
 
 The territory tables of 0.1.5 (`territory_regions`, `transcript_territories`, `territory_coverage`) are no longer created. Subset/superset discrimination is now handled when equivalence classes (EqCs) are built (see [algorithm_details.md](algorithm_details.md)).
@@ -163,12 +178,15 @@ Cohort samples are written to the count matrix and coldata. They also count towa
 | `--output_dir` | (required) | Directory for the analysis package. |
 | `--output_prefix` | the level | Prefix for all output files. |
 | `--level` | `gene` | `gene`, `transcript`, `junction` or `delta_psi` (below). |
-| `--confidence_mode` | `append` | `none`, `append` or `variance` (below). Forced to `none` for `junction` and `delta_psi`. |
+| `--confidence_mode` | `none` | `none`, `append` or `variance` (below). Forced to `none` for `junction` and `delta_psi`. `append` and `variance` need a database built from `--output_confidence` runs, and stop with an error otherwise. |
 | `--variance_base` | 5 | Maximum dispersion multiplier in `variance` mode. |
 | `--min_cpm`, `--min_samples` | 1.0, 3 | Keep features with at least this CPM in at least this many samples (all levels except `delta_psi`). |
 | `--junction_min_average_count`, `--junction_min_samples` | 10, 3 | `delta_psi`: keep junctions averaging at least this many reads per sample and seen in at least this many samples. |
 | `--min_gene_cpm`, `--min_gene_samples` | 2, 3 | `delta_psi`: consider only junctions of genes with at least this CPM in at least this many samples. |
 | `--batch_column` | none | Metadata column added to the design (`~ batch + comparison`). |
+| `--size_factor_mode` | `all` | Which features estimate DESeq2 size factors (`gene` and `transcript` levels): `all` (all features, standard DESeq2), `gene` (gene features only, so a shift in total TE reads stays in the TE log2FCs instead of moving every sample's size factor), `te` (canonical TE features only on TE rows — tests focal TE shifts above global TE / pre-mRNA changes), or `both` (the `gene` pass, plus a companion pass on TE rows with canonical-TE size factors, joined onto the TE rows). Ignored for `junction` and `delta_psi`. |
+| `--qc_covariate` | `none` | Optional continuous `sample_qc` covariate z-scored per comparison and added to the DESeq2 design (`none`, `intronic_ratio` for `qc_intronic_non_te_sense_ratio`, or `spliced_frac` for `qc_spliced_frac_non_te`). Needs the `sample_qc` table in the database. If the treatment itself changes splicing or intron retention, the covariate absorbs part of the true effect. |
+| `--no_host_gene_check` | off | At `--level transcript`, skip the gene-level DESeq2 pass that annotates intragenic TE loci with `host_gene_log2FoldChange`, `host_gene_padj` and `host_coupled`. |
 
 ### Analysis Levels
 
@@ -192,13 +210,16 @@ Cohort samples are written to the count matrix and coldata. They also count towa
 The package directory contains (with the default prefix, which is the level name):
 
 - `gene_counts_matrix.tsv`: the pre-filtered count matrix.
-- `gene_coldata.tsv`: sample metadata, plus one `comp_<name>` column per comparison holding `case`, `control` or `other`.
+- `gene_coldata.tsv`: sample metadata, `qc_*` columns joined from `sample_qc` (when present), plus one `comp_<name>` column per comparison holding `case`, `control` or `other`.
+- `gene_feature_metadata.tsv`: gene vs TE classification, RepeatMasker class and canonical-TE flag (`gene` and `transcript` levels); at `transcript` level, also TE `genomic_context`, overlapping `host_gene_id` (intragenic TEs) and `nearest_gene_id` / `nearest_gene_dist_bp` / `nearest_gene_rel` (intergenic and near-gene TEs).
+- `transcript_host_gene_counts.tsv`: gene-only aggregated counts used for the host-gene DE pass (`transcript` level with TE loci, unless `--no_host_gene_check`).
+- `gene_qc_summary.tsv`, `gene_qc_notices.json`: per-comparison QC summary and warnings (combined notices from `sample_qc`, within-control / within-case pre-mRNA and gDNA coupling, between-arm intronic/gDNA shifts, protocol mismatches, and covariate collinearity), written whenever the database has a `sample_qc` table.
 - `gene_run_deseq2.R`: the R script. Run it from inside the package directory.
 - `gene_<metric>_matrix.tsv`: one matrix per confidence metric, read by the script (`append` and `variance`).
 - `gene_variance_matrix.tsv`: per-sample dispersion multipliers (`variance`).
 - `delta_psi_junction_metadata.tsv`: junction-to-gene links (`delta_psi` only).
 
-The script writes one `<prefix>_<comparison>_DESeq2_results.csv` per comparison, sorted by p-value. Each file has `feature_id`, the apeglm-shrunken DESeq2 columns (`baseMean`, `log2FoldChange`, `lfcSE`, `pvalue`, `padj`) and, in `append` and `variance` modes, the MAJEC columns below.
+The script writes one `<prefix>_<comparison>_DESeq2_results.csv` per comparison, sorted by p-value (plus `<prefix>_<comparison>_TE_internal_DESeq2_results.csv` when `--size_factor_mode both`). Each file has `feature_id`, the apeglm-shrunken DESeq2 columns (`baseMean`, `log2FoldChange`, `lfcSE`, `pvalue`, `padj`), feature metadata / TE context columns, optional `TE_internal_*` focal-TE columns (`both`), optional `host_gene_*` / `host_coupled` / `te_context_flag` columns (`transcript` level), and, in `append` and `variance` modes, the MAJEC confidence columns below.
 
 The pipeline's counts are fractional EM estimates. `majec_prepare_deseq2` rounds them to the nearest integer for DESeq2.
 
@@ -251,7 +272,9 @@ Every transcript-level flag requires `padj` < 0.05:
 ### Transposable Elements and TPM
 
 - `--level gene` tests TE subfamilies alongside genes. `--level transcript` tests individual TE loci alongside isoforms.
-- To place TE loci in the genome, run the pipeline with `--te_coordinates`. Then join `{prefix}_TE_locus_coordinates.tsv` to the results on `locus_id` = `feature_id`. `majec_build_db` does not load that file.
+- By default (`--size_factor_mode all`), DESeq2 estimates size factors from every feature, TEs included. When total TE reads shift between arms, part of that shift moves into the size factors and shows up as a small opposite shift in gene log2FCs. `--size_factor_mode gene` estimates size factors from annotated genes only, so the shift stays in the TE log2FCs. Such a shift can come from gDNA or pre-mRNA as well as from derepression, so read it together with the QC notices below. Use `--size_factor_mode both` when you also want a canonical-TE internal pass (removing global TE / pre-mRNA baseline shifts to test focal TE derepression) joined onto every TE row.
+- At `--level transcript`, `majec_prepare_deseq2` reads `transcript_annotations.genomic_context` from the database, links intragenic TE loci to their overlapping `host_gene_id` (and intergenic/near-gene loci to their `nearest_gene_id`, distance, and upstream/downstream orientation), runs a gene-level DESeq2 fit on the same samples and design, and adds `host_gene_log2FoldChange`, `host_gene_padj`, `host_coupled` (same-strand intragenic TE moving with a significantly DE host gene), and `te_context_flag` (`HOST_COUPLED`, `INTRONIC_SENSE_EXPRESSED_HOST`, `EXONIC_SENSE_EXPRESSED_HOST`, `READTHROUGH_CANDIDATE`, `INTERGENIC`, `OTHER_TE`). The flags describe where a locus sits relative to genes, not why it changed: gDNA carryover also makes many intergenic loci significant. Without the database, run the pipeline with `--te_coordinates` and join `{prefix}_TE_locus_coordinates.tsv` on `locus_id` = `feature_id`.
+- Before reading a global TE shift as derepression, check `sample_qc` (see [Output Files](output_files.md#sample-qc-_sample_qctsv)) and `{prefix}_qc_summary.tsv`. When `sample_qc` is present, `majec_prepare_deseq2` automatically runs within-control and within-case coupling checks plus between-arm Mann-Whitney shift tests on `intronic_non_te_sense_ratio` (and `intronic_antisense_to_sense` on stranded short-read libraries) before you run R. To adjust directly for pre-mRNA variation in the DESeq2 model, pass `--qc_covariate intronic_ratio` (the tool warns if the covariate is strongly collinear with case vs control).
 - Use counts, not TPM, for TE loci. TE loci are genomic intervals, and very short loci get inflated TPM. DESeq2 works on counts. If you rank or filter loci by expression outside DESeq2, use counts or DESeq2-normalized counts too.
 - TPM caveat for genes: on 3′-biased polyA libraries, long transcripts receive fewer reads than their length implies, so any length correction (MAJEC's or another tool's) over-corrects them in TPM.
 
@@ -259,7 +282,7 @@ Every transcript-level flag requires `padj` < 0.05:
 
 ## Step 4: Visualization (`majec_visualize`)
 
-Generate interactive, multi-panel HTML reports for one gene, comparing two groups of samples. Run `majec_add_norm_factors` first.
+Generate interactive, multi-panel HTML reports for one gene, comparing two groups of samples. It needs the `priors` table, so build the database from runs that used `--output_confidence`, and run `majec_add_norm_factors` first. Runs without `--use_subset_penalty` (or without the completeness or TSL models) work: the missing penalties are drawn as 1.0.
 
 ```bash
 majec_visualize \
@@ -314,7 +337,7 @@ Two helper tools run on BAMs before quantification rather than after. See [usage
 - **`majec_calc_thresholds`** computes cohort-wide expression thresholds (25th and 75th percentiles of expressed counts) and writes a JSON file for `majec_run_pipeline --use_bins`. This gives consistent momentum grouping across separately run chunks.
   - It runs featureCounts, so it needs Subread ≥ 2.0.2. Paired-end data is counted as fragments (`--countReadPairs`), the same unit `majec_run_pipeline` uses.
   - Its `--strandedness` defaults to `2`; set it to the value you use for the pipeline.
-- **`majec_calc_frag_len`** writes per-BAM fragment-length statistics (`<BAM file name without .bam>_cDNA_frag_stats.json`) for the optional `majec_run_pipeline --frag_stats_dir` override. It needs samtools.
-  - On paired-end data, 0.2.0 measures the fragment-length distribution during the BAM scan and uses it for TPM by default, so this tool is optional.
+- **`majec_calc_frag_len`** (deprecated, removed in 0.4.0 together with `--frag_stats_dir`) writes per-BAM fragment-length statistics (`<BAM file name without .bam>_cDNA_frag_stats.json`) for the `majec_run_pipeline --frag_stats_dir` override. It reads BAMs with pysam.
+  - On paired-end data, the pipeline measures the fragment-length distribution during the BAM scan and uses it for TPM by default, so this tool is no longer needed.
   - `majec_calc_frag_len` estimates from genomic template length (TLEN), while the in-scan measurement works in transcript coordinates, so the two can differ on spliced libraries. When `--frag_stats_dir` is given, it takes precedence, and the pipeline logs a warning.
   - The statistics files are named after the BAM file name, not the sample name. BAMs that share a file name, such as STAR's default `Aligned.sortedByCoord.out.bam` in per-sample directories, would share one statistics file.
